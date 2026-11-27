@@ -7,7 +7,7 @@
 > тонкие обёртки и установщик, чтобы подключить расшифровку голоса и документов к Hermes одной командой.
 > Все заслуги за распознавание — авторам этих проектов. Лицензии и источники — в [NOTICE.md](NOTICE.md).
 
-**Статус: тестовая сборка 0.2.2, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
+**Статус: тестовая сборка 0.2.3, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
 macOS и Windows не поддерживаются.
 
 ## Что умеет
@@ -25,13 +25,13 @@ macOS и Windows не поддерживаются.
 Одной командой:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.2/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.3/install.sh | bash
 ```
 
 Или через git (так можно сначала прочитать скрипт):
 
 ```bash
-git clone --branch v0.2.2 https://github.com/astraxis-me/hermes-lawyer-helper.git
+git clone --branch v0.2.3 https://github.com/astraxis-me/hermes-lawyer-helper.git
 cd hermes-lawyer-helper
 ./install.sh
 ```
@@ -58,7 +58,7 @@ cd hermes-lawyer-helper
 
 ```bash
 sudo apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg libsndfile1 fonts-dejavu-core bzip2
-git clone --branch v0.2.2 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
+git clone --branch v0.2.3 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
 python3.11 bootstrap.py --yes --activate-soul        # нужен именно CPython 3.11
 ```
 
@@ -137,12 +137,13 @@ WAV должен быть моно, 16 кГц, PCM 16 бит. Результат
 - GigaAM-v4 рассчитан в первую очередь на русскую речь; один вызов `transcribe()` ограничен 30 с (длинные записи автоматически идут через `transcribe_longform` с VAD). Для нерусских записей или как резерв используйте `--engine whisper`.
 - Полная запись целиком читается в память; для очень длинных файлов делите их.
 - Нет автообновления моделей и фонового автообновления скилла — для обновления повторно запустите `install.sh` нового тега.
+- Одновременная установка/обновление одного и того же профиля блокируются (`flock`); при прерывании (`SIGTERM` или `SIGKILL` до записи отметки завершения транзакции) следующий запуск установщика откатывает профиль к прежнему состоянию.
 
 ## Обновление и удаление
 
 ```bash
 # Обновить скилл до нового релиза (SOUL.md, config.yaml и модели сохраняются):
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.2/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.3/install.sh | bash
 
 hermes profile delete hermes-assistant        # удалить профиль вместе с окружением
 rm -rf ~/.local/share/hermes-assistant        # удалить модели

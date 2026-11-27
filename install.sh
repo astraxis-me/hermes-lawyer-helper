@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Цифровой помощник Hermes 0.2.2 — установщик для Linux x86-64 (Ubuntu/Debian).
+# Цифровой помощник Hermes 0.2.3 — установщик для Linux x86-64 (Ubuntu/Debian).
 #
-#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.2/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.3/install.sh | bash
 # или
-#   git clone --branch v0.2.2 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
+#   git clone --branch v0.2.3 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
 #
 # Что делает: ставит системные пакеты (apt, нужен sudo), Python 3.11 (через uv, если своего нет),
 # скачивает модели речи (GigaAM-v4 + разметка голосов, ~495 МБ) и проверяет их SHA-256, ставит профиль Hermes «hermes-assistant»
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
-REPO_REF="${HERMES_ASSISTANT_REF:-v0.2.2}"
+REPO_REF="${HERMES_ASSISTANT_REF:-v0.2.3}"
 REPO_COMMIT="${HERMES_ASSISTANT_COMMIT:-}"
 UV_VERSION="0.13.10"
 UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
@@ -27,6 +27,16 @@ SEG_SHA="24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
 EMB_NAME="3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 EMB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$EMB_NAME"
 SKIP_APT=0; SKIP_MODELS=0; SKIP_HERMES=0; SKIP_TEST=0; WITH_WHISPER=0
+EXPORT_DIR=""
+
+cleanup_export() {
+    if [ -n "$EXPORT_DIR" ] && [ -d "$EXPORT_DIR" ]; then
+        rm -rf "$EXPORT_DIR"
+    fi
+}
+trap cleanup_export EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -123,6 +133,13 @@ if [ -n "$REPO_COMMIT" ]; then
     [ "$actual_commit" = "$REPO_COMMIT" ] || die "Коммит в $SRC ($actual_commit) не совпал с ожидаемым $REPO_COMMIT."
     dirty="$(git -C "$SRC" status --porcelain 2>/dev/null || true)"
     [ -z "$dirty" ] || die "В $SRC есть незакоммиченные изменения; при заданном HERMES_ASSISTANT_COMMIT рабочее дерево должно быть чистым."
+    hidden_flags="$(git -C "$SRC" ls-files -v 2>/dev/null | LC_ALL=C grep -E '^[a-zS] ' || true)"
+    [ -z "$hidden_flags" ] || die "В $SRC есть файлы с флагами assume-unchanged или skip-worktree; при заданном HERMES_ASSISTANT_COMMIT рабочее дерево должно быть чистым."
+    EXPORT_DIR="$(mktemp -d)"
+    chmod 0700 "$EXPORT_DIR"
+    git -C "$SRC" archive --format=tar "$REPO_COMMIT" | tar -xf - -C "$EXPORT_DIR" \
+        || die "Не удалось экспортировать закреплённый коммит $REPO_COMMIT из $SRC."
+    SRC="$EXPORT_DIR"
 fi
 if [ ! -f "$SRC/distribution.yaml" ] || [ ! -f "$SRC/models.sha256" ]; then die "В $SRC нет файлов помощника."; fi
 info "Файлы: $SRC"
@@ -282,12 +299,15 @@ if [ "$SKIP_MODELS" -eq 0 ] && [ "$WITH_WHISPER" -eq 1 ]; then
 fi
 
 # ---------------------------------------------------------------- 6. профиль
-say "6/7 Профиль Hermes «$PROFILE_NAME» (основной профиль не меняется)"
+say "6/7 Профиль Hermes «${PROFILE_NAME}» (основной профиль не меняется)"
 if [ "$SKIP_HERMES" -eq 1 ]; then
     info "Пропускаю установку профиля (--no-hermes)."
     KIT=""
 else
     ROOT_HOME="$("$PY" "$SRC/bootstrap.py" --print-root)"
+    if [ -L "$ROOT_HOME/profiles" ] || [ -L "$ROOT_HOME/profiles/$PROFILE_NAME" ]; then
+        die "Каталог профиля является символической ссылкой, отказываюсь."
+    fi
     args=(--yes --activate-soul --models-dir "$MODELS_DIR")
     if [ -e "$ROOT_HOME/profiles/$PROFILE_NAME" ]; then
         info "Профиль уже есть — обновляю файлы помощника и проверяю окружение (SOUL и конфиги не трогаю)."
@@ -326,7 +346,7 @@ DONE
 else
     cat << DONE
 
-Готово. Цифровой помощник Hermes установлен как профиль «$PROFILE_NAME».
+Готово. Цифровой помощник Hermes установлен как профиль «${PROFILE_NAME}».
 
 Как пользоваться:
   1. Один раз настройте модель для чата в новом профиле:  hermes -p $PROFILE_NAME setup

@@ -1,0 +1,680 @@
+"""Regression tests for bootstrap.py, assistant launcher, and install.sh."""
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent
+LAUNCHER_SRC = ROOT / 'skills' / 'hermes-assistant' / 'assistant'
+
+
+def _write_dist(root: Path, version: str, *, lock_text: str, marker_file: str | None = None) -> None:
+    skill_dir = root / 'skills' / 'hermes-assistant'
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (root / 'distribution.yaml').write_text(
+        f'name: hermes-assistant\nversion: "{version}"\n', encoding='utf-8'
+    )
+    (root / 'SOUL.md.template').write_text(f'# SOUL {version}\n', encoding='utf-8')
+    shutil.copy2(LAUNCHER_SRC, skill_dir / 'assistant')
+    os.chmod(skill_dir / 'assistant', 0o755)
+    (skill_dir / 'requirements.lock').write_text(lock_text, encoding='utf-8')
+    if marker_file:
+        (skill_dir / marker_file).write_text(version + '\n', encoding='utf-8')
+
+
+def _seed_v1_profile(home: Path, models_dir: Path, *, lock_text: str = 'pkg==1.0\n') -> Path:
+    import hashlib
+
+    profile = home / 'profiles' / 'hermes-assistant'
+    skill = profile / 'skills' / 'hermes-assistant'
+    runtime = profile / '.assistant-venv'
+    py_dir = runtime / 'bin'
+    skill.mkdir(parents=True, exist_ok=True)
+    py_dir.mkdir(parents=True, exist_ok=True)
+
+    (profile / 'distribution.yaml').write_text(
+        'name: hermes-assistant\nversion: "0.2.2"\n', encoding='utf-8'
+    )
+    shutil.copy2(LAUNCHER_SRC, skill / 'assistant')
+    os.chmod(skill / 'assistant', 0o755)
+    (skill / 'requirements.lock').write_text(lock_text, encoding='utf-8')
+    (skill / 'v1.txt').write_text('v1\n', encoding='utf-8')
+
+    py = py_dir / 'python'
+    py.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    os.chmod(py, 0o755)
+    lock_hash = hashlib.sha256(lock_text.encode('utf-8')).hexdigest()
+    (runtime / '.ready').write_text(lock_hash + '\n', encoding='utf-8')
+    (runtime / 'v1-venv.txt').write_text('v1-venv\n', encoding='utf-8')
+    (profile / '.models-path').write_text(str(models_dir.resolve()) + '\n', encoding='utf-8')
+    return profile
+
+
+def _bootstrap_runner_code() -> str:
+    return r"""
+import os, pathlib, platform, signal, subprocess, sys, time
+
+sys.path.insert(0, os.environ['BOOT_REPO'])
+sys.platform = 'linux'
+platform.machine = lambda: 'x86_64'
+platform.python_implementation = lambda: 'CPython'
+
+import bootstrap
+
+real_run = subprocess.run
+real_write_json = bootstrap._write_json_atomic
+real_rm_path = bootstrap._rm_path
+
+
+def fake_run(cmd, *args, **kwargs):
+    cmd_list = [str(c) for c in cmd]
+    if len(cmd_list) >= 4 and cmd_list[1:4] == ['-I', '-m', 'venv']:
+        venv_dir = pathlib.Path(cmd_list[4])
+        bin_dir = venv_dir / 'bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        py = bin_dir / 'python'
+        py.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        os.chmod(py, 0o755)
+        (venv_dir / 'v2-venv.txt').write_text('v2-venv\n', encoding='utf-8')
+        hold = os.environ.get('TEST_HOLD_AT')
+        if hold == 'venv':
+            flag = pathlib.Path(os.environ['TEST_READY_FLAG'])
+            flag.write_text('locked\n', encoding='utf-8')
+            go = os.environ.get('TEST_PROCEED_FLAG')
+            while go and not pathlib.Path(go).exists():
+                time.sleep(0.05)
+        return subprocess.CompletedProcess(cmd, 0)
+    if len(cmd_list) >= 4 and cmd_list[1:4] == ['-I', '-m', 'pip']:
+        return subprocess.CompletedProcess(cmd, 0)
+    if len(cmd_list) >= 3 and cmd_list[1:3] == ['profile', 'install']:
+        src = pathlib.Path(cmd_list[3])
+        name = cmd_list[cmd_list.index('--name') + 1]
+        home = pathlib.Path(kwargs.get('env', {}).get('HERMES_HOME') or os.environ['HERMES_HOME'])
+        prof = home / 'profiles' / name
+        (prof / 'skills').mkdir(parents=True, exist_ok=True)
+        shutil_dst = prof / 'skills' / 'hermes-assistant'
+        import shutil
+        shutil.copytree(src / 'skills' / 'hermes-assistant', shutil_dst)
+        shutil.copy2(src / 'distribution.yaml', prof / 'distribution.yaml')
+        return subprocess.CompletedProcess(cmd, 0)
+    return real_run(cmd, *args, **kwargs)
+
+
+def wrapped_write_json(path, data):
+    hold = os.environ.get('TEST_HOLD_AT')
+    if hold == 'before_commit' and data.get('state') == 'committed':
+        pathlib.Path(os.environ['TEST_READY_FLAG']).write_text('before_commit\n', encoding='utf-8')
+        go = os.environ.get('TEST_PROCEED_FLAG')
+        while not (go and pathlib.Path(go).exists()):
+            time.sleep(0.05)
+    real_write_json(path, data)
+    if hold == 'after_commit' and data.get('state') == 'committed':
+        pathlib.Path(os.environ['TEST_READY_FLAG']).write_text('after_commit\n', encoding='utf-8')
+        go = os.environ.get('TEST_PROCEED_FLAG')
+        while not (go and pathlib.Path(go).exists()):
+            time.sleep(0.05)
+
+
+subprocess.run = fake_run
+bootstrap._write_json_atomic = wrapped_write_json
+
+if os.environ.get('TEST_FAIL_MODELS_OPEN') == '1':
+    orig_open = pathlib.Path.open
+    def failing_open(self, mode='r', *args, **kwargs):
+        if '.models-path.tmp.' in self.name and 'x' in mode:
+            raise OSError('simulated models-path write failure')
+        return orig_open(self, mode, *args, **kwargs)
+    pathlib.Path.open = failing_open
+
+bootstrap.ROOT = pathlib.Path(os.environ['BOOT_ROOT']).resolve()
+sys.argv = ['bootstrap.py', *sys.argv[1:]]
+bootstrap.main()
+"""
+
+
+def _run_bootstrap(repo_root: Path, home: Path, args: list[str], extra_env: dict | None = None,
+                   wait: bool = True):
+    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TMPDIR') if k in os.environ}
+    env.update(
+        HOME=str(home.parent),
+        HERMES_HOME=str(home),
+        BOOT_REPO=str(ROOT),
+        BOOT_ROOT=str(repo_root),
+        PYTHONDONTWRITEBYTECODE='1',
+    )
+    if extra_env:
+        env.update(extra_env)
+    cmd = [sys.executable, '-c', _bootstrap_runner_code(), *args]
+    if wait:
+        return subprocess.run(cmd, env=env, text=True, capture_output=True)
+    return subprocess.Popen(cmd, env=env, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def _wait_for(path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f'timed out waiting for {path}')
+
+
+class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
+    def test_profile_symlink_rejected_before_recovery(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            (home / 'profiles').mkdir(parents=True)
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            victim = work / 'victim'
+            (victim / 'skills' / '.hermes-assistant.prev.999').mkdir(parents=True)
+            (victim / 'skills' / 'hermes-assistant').mkdir(parents=True)
+            (victim / '.assistant-venv.prev.999').mkdir(parents=True)
+            (victim / '.assistant-venv').mkdir(parents=True)
+            (victim / 'skills' / '.hermes-assistant.prev.999' / 'keep.txt').write_text('backup', encoding='utf-8')
+            (victim / 'skills' / 'hermes-assistant' / 'live.txt').write_text('live', encoding='utf-8')
+            (victim / '.distribution.yaml.prev.999').write_text('old\n', encoding='utf-8')
+            (victim / 'distribution.yaml').write_text('current\n', encoding='utf-8')
+            (victim / 'sentinel.txt').write_text('untouched', encoding='utf-8')
+            (victim / '.upgrade-txn.json').write_text('{"state":"in_progress"}\n', encoding='utf-8')
+
+            (home / 'profiles' / 'hermes-assistant').symlink_to(victim)
+
+            res = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('ссылка', res.stderr)
+            self.assertTrue((victim / 'skills' / '.hermes-assistant.prev.999' / 'keep.txt').exists())
+            self.assertEqual((victim / 'skills' / 'hermes-assistant' / 'live.txt').read_text(encoding='utf-8'), 'live')
+            self.assertEqual((victim / 'distribution.yaml').read_text(encoding='utf-8'), 'current\n')
+            self.assertTrue((victim / '.assistant-venv.prev.999').is_dir())
+            self.assertTrue((victim / '.upgrade-txn.json').exists())
+            self.assertEqual((victim / 'sentinel.txt').read_text(encoding='utf-8'), 'untouched')
+
+            res_fresh = _run_bootstrap(dist, home, ['--yes'])
+            self.assertNotEqual(res_fresh.returncode, 0)
+            self.assertIn('ссылка', res_fresh.stderr)
+            self.assertEqual((victim / 'sentinel.txt').read_text(encoding='utf-8'), 'untouched')
+
+    def test_internal_symlinks_rejected_without_touching_targets(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==1.0\n')
+            models_v1 = work / 'models-v1'
+            models_v2 = work / 'models-v2'
+            models_v1.mkdir()
+            models_v2.mkdir()
+            victim_file = work / 'victim_file.txt'
+            victim_file.write_text('keep-me\n', encoding='utf-8')
+            victim_dir = work / 'victim_dir'
+            victim_dir.mkdir()
+            (victim_dir / 'inside.txt').write_text('keep-dir\n', encoding='utf-8')
+
+            for bad_name, make_symlink in [
+                ('models_path', lambda p: (p / '.models-path').unlink() or (p / '.models-path').symlink_to(victim_file)),
+                ('soul', lambda p: (p / 'SOUL.md').symlink_to(victim_file)),
+                ('dist_yaml', lambda p: (p / 'distribution.yaml').unlink() or (p / 'distribution.yaml').symlink_to(victim_file)),
+                ('skill', lambda p: shutil.rmtree(p / 'skills' / 'hermes-assistant') or (p / 'skills' / 'hermes-assistant').symlink_to(victim_dir)),
+                ('skills_dir', lambda p: shutil.rmtree(p / 'skills') or (p / 'skills').symlink_to(victim_dir)),
+                ('venv', lambda p: shutil.rmtree(p / '.assistant-venv') or (p / '.assistant-venv').symlink_to(victim_dir)),
+                ('txn', lambda p: (p / '.upgrade-txn.json').symlink_to(victim_file)),
+            ]:
+                sub_home = work / f'home_{bad_name}'
+                profile = _seed_v1_profile(sub_home, models_v1)
+                make_symlink(profile)
+                res = _run_bootstrap(dist, sub_home, ['--yes', '--reuse-existing', '--activate-soul', '--models-dir', str(models_v2)])
+                self.assertNotEqual(res.returncode, 0, f'{bad_name} unexpectedly succeeded')
+                self.assertIn('ссылка', res.stderr, bad_name)
+                self.assertEqual(victim_file.read_text(encoding='utf-8'), 'keep-me\n')
+                self.assertEqual((victim_dir / 'inside.txt').read_text(encoding='utf-8'), 'keep-dir\n')
+
+            # Lockfile symlink must also be rejected
+            lock_home = work / 'home_lock'
+            _seed_v1_profile(lock_home, models_v1)
+            (lock_home / 'profiles' / '.hermes-assistant.bootstrap.lock').symlink_to(victim_file)
+            res = _run_bootstrap(dist, lock_home, ['--yes', '--reuse-existing'])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('ссылка', res.stderr)
+            self.assertEqual(victim_file.read_text(encoding='utf-8'), 'keep-me\n')
+
+    def test_concurrent_updates_blocked_by_exclusive_lock(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v1.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'p1.ready'
+            proceed_flag = work / 'p1.go'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing'],
+                extra_env={
+                    'TEST_HOLD_AT': 'venv',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                txn_before = (profile / '.upgrade-txn.json').read_text(encoding='utf-8')
+                self.assertIn('"in_progress"', txn_before)
+                prev_dirs = list(profile.glob('.assistant-venv.prev.*'))
+                self.assertEqual(len(prev_dirs), 1)
+
+                # Concurrent second update must fail immediately and NOT touch backups or txn
+                p2 = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+                self.assertNotEqual(p2.returncode, 0)
+                self.assertIn('уже выполняется', p2.stderr)
+                self.assertTrue((profile / '.upgrade-txn.json').exists())
+                self.assertEqual((profile / '.upgrade-txn.json').read_text(encoding='utf-8'), txn_before)
+                self.assertTrue(prev_dirs[0].exists())
+
+                proceed_flag.write_text('go\n', encoding='utf-8')
+                out1, err1 = p1.communicate(timeout=10)
+                self.assertEqual(p1.returncode, 0, (out1 or '') + (err1 or ''))
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+            self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            # Subsequent run after lock release succeeds
+            p3 = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+
+    def test_sigkill_releases_profile_lock_for_next_run(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v1.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'p1.ready'
+            proceed_flag = work / 'p1.go'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing'],
+                extra_env={
+                    'TEST_HOLD_AT': 'venv',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            # OS flock must be released immediately on SIGKILL; next run acquires lock and recovers
+            dist_v1 = work / 'dist_v1'
+            _write_dist(dist_v1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            p2 = _run_bootstrap(dist_v1, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn('Восстановлено прежнее состояние', p2.stdout)
+            self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists())
+
+    def test_late_sigkill_after_venv_ready_rolls_back_on_next_run(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v2 = work / 'models-v2'
+            models_v1.mkdir()
+            models_v2.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'ready.flag'
+            proceed_flag = work / 'proceed.flag'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing', '--activate-soul', '--models-dir', str(models_v2)],
+                extra_env={
+                    'TEST_HOLD_AT': 'before_commit',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                # .ready was ALREADY written, yet commit marker has not been written
+                self.assertTrue((profile / '.assistant-venv' / '.ready').is_file())
+                self.assertIn('"in_progress"', (profile / '.upgrade-txn.json').read_text(encoding='utf-8'))
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            # Assistant launcher must refuse to run while uncommitted journal exists
+            launcher = profile / 'skills' / 'hermes-assistant' / 'assistant'
+            blocked = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('не завершено', blocked.stderr)
+
+            # Next run with matching v1 (or any run) recovers v1 cleanly instead of keeping partial v2
+            dist_v1 = work / 'dist_v1'
+            _write_dist(dist_v1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            res2 = _run_bootstrap(dist_v1, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn('Восстановлено прежнее состояние', res2.stdout)
+            self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertFalse((profile / '.assistant-venv' / 'v2-venv.txt').exists())
+            self.assertEqual((profile / '.models-path').read_text(encoding='utf-8').strip(), str(models_v1.resolve()))
+            self.assertFalse((profile / 'SOUL.md').exists())
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+            self.assertEqual(list(profile.glob('*.prev.*')), [])
+            unblocked = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
+            self.assertEqual(unblocked.returncode, 0, unblocked.stderr)
+            self.assertEqual(unblocked.stdout.strip(), str(models_v1.resolve()))
+
+    def test_late_sigkill_when_venv_unchanged_still_rolls_back(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v1.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==1.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'ready.flag'
+            proceed_flag = work / 'proceed.flag'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing'],
+                extra_env={
+                    'TEST_HOLD_AT': 'before_commit',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            # Recover directly using bootstrap._recover_orphaned_backups and verify v1 is back
+            dist_v1 = work / 'dist_v1'
+            _write_dist(dist_v1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            res2 = _run_bootstrap(dist_v1, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn('Восстановлено прежнее состояние', res2.stdout)
+            self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertFalse((profile / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            self.assertIn('0.2.2', (profile / 'distribution.yaml').read_text(encoding='utf-8'))
+
+    def test_post_commit_sigkill_keeps_v2_and_cleans_leftovers(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v2 = work / 'models-v2'
+            models_v1.mkdir()
+            models_v2.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'ready.flag'
+            proceed_flag = work / 'proceed.flag'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing', '--models-dir', str(models_v2)],
+                extra_env={
+                    'TEST_HOLD_AT': 'after_commit',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            # Assistant is allowed immediately after commit
+            launcher = profile / 'skills' / 'hermes-assistant' / 'assistant'
+            ok = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), str(models_v2.resolve()))
+
+            # Next run cleans up leftovers without rolling back v2
+            res2 = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertNotIn('Восстановлено прежнее состояние', res2.stdout)
+            self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            self.assertTrue((profile / '.assistant-venv' / 'v2-venv.txt').exists())
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+            self.assertEqual(list(profile.glob('*.prev.*')), [])
+
+    def test_sigterm_and_late_models_failure_and_legacy_recovery(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # 1. SIGTERM mid-upgrade
+            home1 = work / 'h1'
+            models1 = work / 'm1'
+            models1.mkdir()
+            prof1 = _seed_v1_profile(home1, models1, lock_text='pkg==1.0\n')
+            dist2 = work / 'dist2'
+            _write_dist(dist2, '0.2.3', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            rflag = work / 'term.ready'
+            pflag = work / 'term.go'
+            proc = _run_bootstrap(
+                dist2, home1, ['--yes', '--reuse-existing'],
+                extra_env={'TEST_HOLD_AT': 'venv', 'TEST_READY_FLAG': str(rflag), 'TEST_PROCEED_FLAG': str(pflag)},
+                wait=False,
+            )
+            _wait_for(rflag)
+            proc.terminate()
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM, (out or '') + (err or ''))
+            self.assertTrue((prof1 / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertTrue((prof1 / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertFalse((prof1 / '.upgrade-txn.json').exists())
+
+            # 2. Late failure writing .models-path
+            home2 = work / 'h2'
+            prof2 = _seed_v1_profile(home2, models1, lock_text='pkg==1.0\n')
+            res_fail = _run_bootstrap(
+                dist2, home2, ['--yes', '--reuse-existing', '--models-dir', str(models1)],
+                extra_env={'TEST_FAIL_MODELS_OPEN': '1'},
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertTrue((prof2 / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertTrue((prof2 / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertEqual((prof2 / '.models-path').read_text(encoding='utf-8').strip(), str(models1.resolve()))
+            self.assertFalse((prof2 / '.upgrade-txn.json').exists())
+
+            # 3. Legacy v0.2.2 crash fallback (no .upgrade-txn.json, missing .ready)
+            home3 = work / 'h3'
+            prof3 = _seed_v1_profile(home3, models1, lock_text='pkg==1.0\n')
+            (prof3 / '.assistant-venv').rename(prof3 / '.assistant-venv.prev.777')
+            (prof3 / '.assistant-venv').mkdir()
+            (prof3 / 'skills' / 'hermes-assistant').rename(prof3 / 'skills' / '.hermes-assistant.prev.777')
+            (prof3 / 'skills' / 'hermes-assistant').mkdir()
+            (prof3 / 'distribution.yaml').rename(prof3 / '.distribution.yaml.prev.777')
+            (prof3 / 'distribution.yaml').write_text('name: hermes-assistant\nversion: "0.2.2"\n', encoding='utf-8')
+            dist1 = work / 'dist1'
+            _write_dist(dist1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            res_leg = _run_bootstrap(dist1, home3, ['--yes', '--reuse-existing'])
+            self.assertEqual(res_leg.returncode, 0, res_leg.stdout + res_leg.stderr)
+            self.assertIn('Восстановлено прежнее состояние', res_leg.stdout)
+            self.assertTrue((prof3 / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertTrue((prof3 / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+
+
+class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
+    def _make_fake_bin(self, fake_bin: Path) -> None:
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        scripts = {
+            'uname': '#!/bin/sh\ncase "${1:-}" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac\n',
+            'ldd': '#!/bin/sh\necho "ldd (GNU libc) 2.41"\n',
+            'tesseract': '#!/bin/sh\nif [ "${1:-}" = "--list-langs" ]; then printf "List of available languages (2):\\neng\\nrus\\n"; else echo "tesseract 5.5.0"; fi\n',
+            'pdfinfo': '#!/bin/sh\nexit 0\n',
+            'pdftotext': '#!/bin/sh\nexit 0\n',
+            'pdftoppm': '#!/bin/sh\nexit 0\n',
+            'pdfunite': '#!/bin/sh\nexit 0\n',
+            'ffmpeg': '#!/bin/sh\nexit 0\n',
+            'curl': '#!/bin/sh\nexit 0\n',
+            'hermes': '#!/bin/sh\nexit 0\n',
+        }
+        for name, body in scripts.items():
+            p = fake_bin / name
+            p.write_text(body, encoding='utf-8')
+            os.chmod(p, 0o755)
+        py311 = shutil.which('python3.11')
+        self.assertIsNotNone(py311, 'python3.11 is required for install.sh tests')
+        (fake_bin / 'python3.11').symlink_to(py311)
+
+    def _init_repo_copy(self, repo: Path) -> str:
+        repo.mkdir(parents=True, exist_ok=True)
+        for name in ('install.sh', 'bootstrap.py', 'distribution.yaml', 'models.sha256', 'SOUL.md.template'):
+            shutil.copy2(ROOT / name, repo / name)
+        skills_dst = repo / 'skills' / 'hermes-assistant'
+        skills_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LAUNCHER_SRC, skills_dst / 'assistant')
+        os.chmod(skills_dst / 'assistant', 0o755)
+        subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'init'], check=True)
+        return subprocess.run(
+            ['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, text=True, stdout=subprocess.PIPE
+        ).stdout.strip()
+
+    def test_commit_pin_rejects_hidden_flags_and_exports_clean_archive(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            fake_bin = work / 'bin'
+            self._make_fake_bin(fake_bin)
+            repo = work / 'repo'
+            sha = self._init_repo_copy(repo)
+            home = work / 'hermes_home'
+            home.mkdir()
+            tmpdir = work / 'tmp'
+            tmpdir.mkdir()
+
+            env = {
+                'PATH': f'{fake_bin}:/usr/bin:/bin',
+                'HOME': str(work),
+                'HERMES_HOME': str(home),
+                'TMPDIR': str(tmpdir),
+                'LC_ALL': 'en_US.UTF-8',
+                'HERMES_ASSISTANT_COMMIT': sha,
+            }
+            cmd = ['bash', str(repo / 'install.sh'), '--skip-apt', '--skip-models', '--no-hermes', '--skip-test']
+
+            # 1. Clean repo succeeds under UTF-8 locale and cleans EXPORT_DIR
+            ok = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertNotIn(str(repo), ok.stdout.split('Файлы: ')[1].splitlines()[0])
+            self.assertEqual(list(tmpdir.iterdir()), [])
+
+            # 2. Wrong commit rejected
+            bad_sha_env = {**env, 'HERMES_ASSISTANT_COMMIT': '0' * 40}
+            bad_sha = subprocess.run(cmd, env=bad_sha_env, text=True, capture_output=True)
+            self.assertNotEqual(bad_sha.returncode, 0)
+            self.assertIn('не совпал', bad_sha.stderr)
+
+            # 3. Modified tracked file rejected
+            orig_dist = (repo / 'distribution.yaml').read_text(encoding='utf-8')
+            (repo / 'distribution.yaml').write_text(orig_dist + '# dirty\n', encoding='utf-8')
+            dirty = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn('незакоммиченные изменения', dirty.stderr)
+
+            # 4. assume-unchanged hides dirty file from git status, must still be rejected!
+            subprocess.run(['git', '-C', str(repo), 'update-index', '--assume-unchanged', 'distribution.yaml'], check=True)
+            hidden_au = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertNotEqual(hidden_au.returncode, 0)
+            self.assertIn('assume-unchanged', hidden_au.stderr)
+            subprocess.run(['git', '-C', str(repo), 'update-index', '--no-assume-unchanged', 'distribution.yaml'], check=True)
+
+            # 5. skip-worktree hides dirty file from git status, must still be rejected!
+            subprocess.run(['git', '-C', str(repo), 'update-index', '--skip-worktree', 'distribution.yaml'], check=True)
+            hidden_sw = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertNotEqual(hidden_sw.returncode, 0)
+            self.assertIn('skip-worktree', hidden_sw.stderr)
+            subprocess.run(['git', '-C', str(repo), 'update-index', '--no-skip-worktree', 'distribution.yaml'], check=True)
+            (repo / 'distribution.yaml').write_text(orig_dist, encoding='utf-8')
+
+            # 6. Untracked file rejected
+            (repo / 'evil.txt').write_text('x\n', encoding='utf-8')
+            untracked = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertNotEqual(untracked.returncode, 0)
+            self.assertIn('незакоммиченные изменения', untracked.stderr)
+
+    def test_install_sh_rejects_profile_symlink_early(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            fake_bin = work / 'bin'
+            self._make_fake_bin(fake_bin)
+            home = work / 'hermes_home'
+            (home / 'profiles').mkdir(parents=True)
+            victim = work / 'victim'
+            victim.mkdir()
+            (victim / 'keep.txt').write_text('untouched\n', encoding='utf-8')
+            (home / 'profiles' / 'hermes-assistant').symlink_to(victim)
+
+            env = {
+                'PATH': f'{fake_bin}:/usr/bin:/bin',
+                'HOME': str(work),
+                'HERMES_HOME': str(home),
+                'LC_ALL': 'en_US.UTF-8',
+            }
+            res = subprocess.run(
+                ['bash', str(ROOT / 'install.sh'), '--skip-apt', '--skip-models', '--skip-test'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('символической ссылкой', res.stderr)
+            self.assertEqual((victim / 'keep.txt').read_text(encoding='utf-8'), 'untouched\n')
+
+
+if __name__ == '__main__':
+    unittest.main()
