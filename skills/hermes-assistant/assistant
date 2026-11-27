@@ -7,12 +7,17 @@ if [ ! -x "$py" ] || [ ! -f "$profile/.assistant-venv/.ready" ]; then
     printf '%s\n' 'Окружение помощника не найдено или установка не завершена: запустите install.sh (или bootstrap.py) из репозитория hermes-lawyer-helper.' >&2
     exit 1
 fi
-if [ -e "$profile/.upgrade-txn.json" ] || [ -L "$profile/.upgrade-txn.json" ]; then
-    if [ -L "$profile/.upgrade-txn.json" ] || [ ! -f "$profile/.upgrade-txn.json" ] || ! "$py" -E -s -B -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if isinstance(d, dict) and d.get("state") == "committed" else 1)' "$profile/.upgrade-txn.json" 2>/dev/null; then
-        printf '%s\n' 'Обновление помощника не завершено (или идёт сейчас): дождитесь завершения или повторно запустите install.sh (или bootstrap.py).' >&2
-        exit 1
+profiles_dir=$(dirname -- "$profile")
+profile_name=$(basename -- "$profile")
+fresh_txn="$profiles_dir/.${profile_name}.install-txn.json"
+for txn in "$profile/.upgrade-txn.json" "$fresh_txn"; do
+    if [ -e "$txn" ] || [ -L "$txn" ]; then
+        if [ -L "$txn" ] || [ ! -f "$txn" ] || ! "$py" -E -s -B -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if isinstance(d, dict) and d.get("state") == "committed" else 1)' "$txn" 2>/dev/null; then
+            printf '%s\n' 'Обновление помощника не завершено (или идёт сейчас): дождитесь завершения или повторно запустите install.sh (или bootstrap.py).' >&2
+            exit 1
+        fi
     fi
-fi
+done
 case "${1:-}" in
     speech)
         shift
@@ -27,12 +32,32 @@ case "${1:-}" in
         [ "$#" -eq 1 ] || exit 2
         # Каталог с моделями речи: переменная, затем файл рядом с профилем, затем путь по умолчанию.
         if [ -n "${HERMES_ASSISTANT_MODELS:-}" ]; then
-            printf '%s\n' "$HERMES_ASSISTANT_MODELS"
+            models_dir="$HERMES_ASSISTANT_MODELS"
         elif [ -f "$profile/.models-path" ]; then
-            cat "$profile/.models-path"
+            models_dir=$(cat "$profile/.models-path")
         else
-            printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models"
+            models_dir="${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models"
         fi
+        "$py" -E -s -B -c '
+import os, stat, sys
+from pathlib import Path
+raw = os.path.expanduser(sys.argv[1])
+if not raw or any(c in raw for c in ("\n", "\r", "\x00")) or ".." in Path(raw).parts:
+    raise SystemExit("Некорректный путь к моделям: " + repr(sys.argv[1]))
+abs_p = Path(os.path.abspath(raw))
+cur = Path("/")
+for idx, part in enumerate(abs_p.parts):
+    if idx > 0:
+        cur = cur / part
+    if not cur.exists() and not cur.is_symlink():
+        raise SystemExit("Каталог моделей не найден: " + str(abs_p))
+    st = cur.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit("Путь к моделям содержит символическую ссылку: " + str(cur))
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit("Путь к моделям не является каталогом: " + str(cur))
+print(abs_p)
+' "$models_dir"
         ;;
     test)
         [ "$#" -eq 1 ] || exit 2

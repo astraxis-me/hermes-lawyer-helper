@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
 import json
 import math
+import os
+import stat
 import wave
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -22,6 +26,11 @@ GIGAAM_REQUIRED_FILES = (
     "vad.safetensors",
     "vad_config.json",
 )
+GIGAAM_PINNED_SHA256 = {
+    "config.json": "05bc09964ee47e29c1e926ef01d70978e3d686d102f1ca0324067bead88682ca",
+    "modeling_gigaam.py": "dc0b2b56e98c55dddcce2ec6400ea8df3958883a700c153a869577bcf4f52db8",
+    "vad_config.json": "a2668614c2e0f8385115b6676c10c4cc02eb105bec4b4982582c56838c4b1141",
+}
 _EPS = 1e-9
 _TAIL_PAD_TOL = 0.15
 _WORD_SEG_TOL = 0.05
@@ -132,6 +141,75 @@ def _file(path: str | Path) -> Path:
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError(f"expected a nonempty local file: {path}")
     return path
+
+
+def _check_no_symlink_ancestors(path: str | Path) -> Path:
+    raw = os.path.expanduser(str(path))
+    if not raw or any(ch in raw for ch in ("\n", "\r", "\x00")) or ".." in Path(raw).parts:
+        raise ValueError(f"invalid model path: {path!r}")
+    abs_path = Path(os.path.abspath(raw))
+    cur = Path("/")
+    for idx, part in enumerate(abs_path.parts):
+        if idx > 0:
+            cur = cur / part
+        if not cur.exists() and not cur.is_symlink():
+            raise ValueError(f"model path does not exist: {cur}")
+        st = cur.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink not allowed in model path: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"expected directory in model path: {cur}")
+    return abs_path
+
+
+def _verify_gigaam_model_dir(raw_model_dir: str | Path) -> Path:
+    model = _check_no_symlink_ancestors(raw_model_dir)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(model, os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
+    try:
+        st = os.fstat(dir_fd)
+        uid = os.getuid()
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"GigaAM model path is not a directory: {model}")
+        if st.st_uid != uid:
+            raise ValueError(f"GigaAM model directory must be owned by current user: {model}")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise ValueError(
+                f"GigaAM model directory permissions must be owner-only (0700/0500), got {oct(stat.S_IMODE(st.st_mode))}: {model}"
+            )
+        for entry in os.listdir(dir_fd):
+            if entry.endswith(".py") and entry != "modeling_gigaam.py":
+                raise ValueError(f"unexpected Python file in GigaAM model directory: {entry}")
+        for name in GIGAAM_REQUIRED_FILES:
+            try:
+                ffd = os.open(name, os.O_RDONLY | o_nofollow | o_cloexec, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise ValueError(f"expected a nonempty local file: {model / name}") from None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"symlink not allowed for GigaAM model file: {model / name}") from exc
+                raise
+            try:
+                fst = os.fstat(ffd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size == 0:
+                    raise ValueError(f"expected a nonempty local file: {model / name}")
+                if fst.st_uid != uid or (stat.S_IMODE(fst.st_mode) & 0o022):
+                    raise ValueError(f"GigaAM model file permissions/owner untrusted: {model / name}")
+                expected_sha = GIGAAM_PINNED_SHA256.get(name)
+                if expected_sha is not None:
+                    digest = hashlib.sha256()
+                    with os.fdopen(os.dup(ffd), "rb") as fh:
+                        while chunk := fh.read(1024 * 1024):
+                            digest.update(chunk)
+                    if digest.hexdigest() != expected_sha:
+                        raise ValueError(f"SHA-256 mismatch for GigaAM file {name}: {model / name}")
+            finally:
+                os.close(ffd)
+    finally:
+        os.close(dir_fd)
+    return model
 
 
 def _read_wav(path: str | Path):
@@ -345,9 +423,7 @@ def run(
             raise ValueError("use model_dir for engine='gigaam' or set engine='whisper'")
         if model_dir is None:
             raise ValueError("provide model_dir for engine='gigaam'")
-        model = Path(model_dir).expanduser().resolve()
-        for name in GIGAAM_REQUIRED_FILES:
-            _file(model / name)
+        model = _verify_gigaam_model_dir(model_dir)
     diar_models = None
     if segmentation_model is not None and embedding_model is not None:
         diar_models = (_file(segmentation_model), _file(embedding_model))

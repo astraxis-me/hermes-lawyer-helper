@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -193,15 +194,22 @@ class GigaAMTests(unittest.TestCase):
         self._np = np
         directory = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.wav = self.root / "fixture.wav"
         with wave.open(str(self.wav), "wb") as out:
             out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
             out.writeframes(struct.pack("<hh", -32768, 16384) * 16000)
         self.gigaam = self.root / "gigaam-v4"
-        self.gigaam.mkdir()
+        self.gigaam.mkdir(mode=0o700)
+        os.chmod(self.gigaam, 0o700)
         for name in speech.GIGAAM_REQUIRED_FILES:
-            (self.gigaam / name).write_bytes(b"mock")
+            p = self.gigaam / name
+            p.write_bytes(b"mock")
+            os.chmod(p, 0o600)
+        mock_hash = hashlib.sha256(b"mock").hexdigest()
+        sha_patch = patch.dict(speech.GIGAAM_PINNED_SHA256, {k: mock_hash for k in speech.GIGAAM_PINNED_SHA256})
+        sha_patch.start()
+        self.addCleanup(sha_patch.stop)
         self.seg = self.root / "seg.onnx"
         self.emb = self.root / "emb.onnx"
         for path in (self.seg, self.emb):
@@ -455,3 +463,45 @@ class GigaAMTests(unittest.TestCase):
             )
         self.assertEqual(out["speaker_turns"], [{"start": 0.0, "end": 2.0, "speaker": 0}])
         self.assertTrue(any("clamped" in w for w in out["warnings"]))
+
+
+class GigaAMTrustBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.wav = self.root / "fixture.wav"
+        with wave.open(str(self.wav), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            out.writeframes(struct.pack("<hh", -32768, 16384) * 16000)
+        self.gigaam = self.root / "gigaam-v4"
+        self.gigaam.mkdir(mode=0o700)
+        os.chmod(self.gigaam, 0o700)
+        for name in speech.GIGAAM_REQUIRED_FILES:
+            p = self.gigaam / name
+            p.write_bytes(b"tampered")
+            os.chmod(p, 0o600)
+
+    def test_tampered_modeling_code_rejected_before_transformers_import(self):
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                speech.run(self.wav, model_dir=self.gigaam)
+
+    def test_extra_python_file_rejected(self):
+        (self.gigaam / "evil.py").write_text("print('hi')\n", encoding="utf-8")
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "unexpected Python file"):
+                speech.run(self.wav, model_dir=self.gigaam)
+
+    def test_group_readable_dir_permissions_rejected(self):
+        os.chmod(self.gigaam, 0o755)
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                speech.run(self.wav, model_dir=self.gigaam)
+
+    def test_symlink_ancestor_rejected(self):
+        sym_parent = self.root / "sym_parent"
+        sym_parent.symlink_to(self.root)
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "symlink not allowed"):
+                speech.run(self.wav, model_dir=sym_parent / "gigaam-v4")

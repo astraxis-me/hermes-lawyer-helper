@@ -107,6 +107,13 @@ def fake_run(cmd, *args, **kwargs):
             raise subprocess.CalledProcessError(1, cmd_list)
         shutil_dst = prof / 'skills' / 'hermes-assistant'
         import shutil
+        if os.environ.get('TEST_HOLD_AT') == 'fresh_hermes':
+            (prof / 'skills' / 'partial-dir').mkdir(parents=True, exist_ok=True)
+            (prof / 'skills' / 'partial-dir' / 'half.txt').write_text('half\n', encoding='utf-8')
+            pathlib.Path(os.environ['TEST_READY_FLAG']).write_text('fresh_hermes\n', encoding='utf-8')
+            go = os.environ.get('TEST_PROCEED_FLAG')
+            while not (go and pathlib.Path(go).exists()):
+                time.sleep(0.05)
         shutil.copytree(src / 'skills' / 'hermes-assistant', shutil_dst)
         shutil.copy2(src / 'distribution.yaml', prof / 'distribution.yaml')
         return subprocess.CompletedProcess(cmd, 0)
@@ -185,7 +192,7 @@ if os.environ.get('TEST_FAIL_SYNC') == '1':
         raise ValueError('simulated early sync failure')
     bootstrap.sync_distribution = failing_sync
 
-bootstrap.ROOT = pathlib.Path(os.environ['BOOT_ROOT']).resolve()
+bootstrap.ROOT = pathlib.Path(os.path.abspath(os.environ['BOOT_ROOT']))
 sys.argv = ['bootstrap.py', *sys.argv[1:]]
 bootstrap.main()
 """
@@ -221,7 +228,7 @@ def _wait_for(path: Path, timeout: float = 5.0) -> None:
 class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
     def test_profile_symlink_rejected_before_recovery(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             (home / 'profiles').mkdir(parents=True)
             dist = work / 'dist'
@@ -258,7 +265,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_internal_symlinks_rejected_without_touching_targets(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             dist = work / 'dist'
             _write_dist(dist, '0.2.3', lock_text='pkg==1.0\n')
@@ -301,7 +308,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_concurrent_updates_blocked_by_exclusive_lock(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v1.mkdir()
@@ -353,7 +360,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_sigkill_releases_profile_lock_for_next_run(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v1.mkdir()
@@ -394,7 +401,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_late_sigkill_after_venv_ready_rolls_back_on_next_run(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v2 = work / 'models-v2'
@@ -453,7 +460,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_late_sigkill_when_venv_unchanged_still_rolls_back(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v1.mkdir()
@@ -495,7 +502,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_post_commit_sigkill_keeps_v2_and_cleans_leftovers(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v2 = work / 'models-v2'
@@ -544,7 +551,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_sigterm_and_late_models_failure_and_legacy_recovery(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             # 1. SIGTERM mid-upgrade
             home1 = work / 'h1'
             models1 = work / 'm1'
@@ -581,7 +588,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
             self.assertEqual((prof2 / '.models-path').read_text(encoding='utf-8').strip(), str(models1.resolve()))
             self.assertFalse((prof2 / '.upgrade-txn.json').exists())
 
-            # 3. Legacy v0.2.2 crash fallback (no .upgrade-txn.json, missing .ready)
+            # 3. Legacy crash without .upgrade-txn.json must FAIL SAFE and not restore unverified .prev.*
             home3 = work / 'h3'
             prof3 = _seed_v1_profile(home3, models1, lock_text='pkg==1.0\n')
             (prof3 / '.assistant-venv').rename(prof3 / '.assistant-venv.prev.777')
@@ -593,14 +600,13 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
             dist1 = work / 'dist1'
             _write_dist(dist1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
             res_leg = _run_bootstrap(dist1, home3, ['--yes', '--reuse-existing'])
-            self.assertEqual(res_leg.returncode, 0, res_leg.stdout + res_leg.stderr)
-            self.assertIn('Восстановлено прежнее состояние', res_leg.stdout)
-            self.assertTrue((prof3 / '.assistant-venv' / 'v1-venv.txt').exists())
-            self.assertTrue((prof3 / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertNotEqual(res_leg.returncode, 0)
+            self.assertIn('без журнала транзакции', res_leg.stderr)
+            self.assertIn('0.2.2', (prof3 / 'distribution.yaml').read_text(encoding='utf-8'))
 
     def test_sigkill_during_dist_backup_open_preserves_manifest(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v1.mkdir()
@@ -645,7 +651,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_sigkill_during_models_backup_open_preserves_models_path(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models_v1 = work / 'models-v1'
             models_v2 = work / 'models-v2'
@@ -702,7 +708,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
         import bootstrap
 
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             models_v1 = work / 'models-v1'
             models_v1.mkdir()
 
@@ -792,11 +798,11 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
                         encoding='utf-8',
                     )
 
-                if mode == 'malformed_txn':
+                if mode in ('malformed_txn', 'legacy_no_txn'):
                     with self.assertRaises(ValueError):
                         bootstrap._recover_orphaned_backups(profile)
-                    self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), 'broken\n')
-                    self.assertEqual((profile / '.models-path').read_text(encoding='utf-8'), '/broken/models\n')
+                    self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), 'broken\n', mode)
+                    self.assertEqual((profile / '.models-path').read_text(encoding='utf-8'), '/broken/models\n', mode)
                     continue
 
                 bootstrap._recover_orphaned_backups(profile)
@@ -813,7 +819,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_early_failure_preserves_invalid_or_unready_runtime(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             models1 = work / 'm1'
             models1.mkdir()
             dist = work / 'dist'
@@ -850,7 +856,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
         import bootstrap
 
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             models1 = work / 'm1'
             models1.mkdir()
 
@@ -899,7 +905,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
         import bootstrap
 
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models1 = work / 'm1'
             models1.mkdir()
@@ -930,7 +936,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_lockfile_hardlink_rejected_without_truncating_target(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             models1 = work / 'm1'
             models1.mkdir()
@@ -949,7 +955,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_fresh_install_failure_cleans_up_partial_profile_and_atomic_soul(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             dist = work / 'dist'
             _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
 
@@ -971,20 +977,20 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_models_dir_newline_rejected(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             dist = work / 'dist'
             _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
             home = work / 'hermes'
             res = _run_bootstrap(dist, home, ['--yes', '--models-dir', str(work / 'bad\nmodels')])
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn('переводы строк', res.stderr)
+            self.assertIn('недопустимые символы', res.stderr)
 
     def test_sync_distribution_rejects_source_symlink(self):
         sys.path.insert(0, str(ROOT))
         import bootstrap
 
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             dist = work / 'dist'
             _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
             secret = work / 'secret.txt'
@@ -1000,7 +1006,7 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
 
     def test_launcher_rejects_nested_committed_json(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             home = work / 'hermes'
             m1 = work / 'm1'
             m1.mkdir()
@@ -1016,6 +1022,197 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
             (profile / '.upgrade-txn.json').write_text('{"state": "committed"}\n', encoding='utf-8')
             good = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
             self.assertEqual(good.returncode, 0, good.stderr)
+
+    def test_a1_fresh_install_sigkill_before_and_after_hermes_recovers_and_succeeds(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.6', lock_text='pkg==1.0\n', marker_file='v2.txt')
+
+            # 1. SIGKILL mid-hermes profile install (leaves partial skills/ + .install-txn.json)
+            h1 = work / 'h1'
+            r1 = work / 'h1.ready'
+            g1 = work / 'h1.go'
+            p1 = _run_bootstrap(
+                dist, h1, ['--yes', '--activate-soul'],
+                extra_env={'TEST_HOLD_AT': 'fresh_hermes', 'TEST_READY_FLAG': str(r1), 'TEST_PROCEED_FLAG': str(g1)},
+                wait=False,
+            )
+            try:
+                _wait_for(r1)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            prof1 = h1 / 'profiles' / 'hermes-assistant'
+            self.assertTrue((prof1 / 'skills' / 'partial-dir').exists())
+            self.assertTrue((h1 / 'profiles' / '.hermes-assistant.install-txn.json').exists())
+            # Re-running fresh install recovers by wiping entire partial profile (incl. skills/) and finishes rc=0
+            res1 = _run_bootstrap(dist, h1, ['--yes', '--activate-soul'])
+            self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+            self.assertFalse((prof1 / 'skills' / 'partial-dir').exists())
+            self.assertTrue((prof1 / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            self.assertTrue((prof1 / 'SOUL.md').is_file())
+            self.assertFalse((h1 / 'profiles' / '.hermes-assistant.install-txn.json').exists())
+
+            # 2. SIGKILL mid-venv during fresh install; launcher refuses while in_progress; --reuse-existing also recovers cleanly
+            h2 = work / 'h2'
+            r2 = work / 'h2.ready'
+            g2 = work / 'h2.go'
+            p2 = _run_bootstrap(
+                dist, h2, ['--yes', '--activate-soul'],
+                extra_env={'TEST_HOLD_AT': 'venv', 'TEST_READY_FLAG': str(r2), 'TEST_PROCEED_FLAG': str(g2)},
+                wait=False,
+            )
+            try:
+                _wait_for(r2)
+                p2.kill()
+                p2.wait(timeout=5)
+            finally:
+                if p2.poll() is None:
+                    p2.kill()
+                    p2.wait()
+                if p2.stderr is not None:
+                    p2.stderr.close()
+
+            prof2 = h2 / 'profiles' / 'hermes-assistant'
+            (prof2 / '.assistant-venv' / '.ready').write_text('fake\n', encoding='utf-8')
+            launcher2 = prof2 / 'skills' / 'hermes-assistant' / 'assistant'
+            blocked = subprocess.run(['sh', str(launcher2), 'models-dir'], text=True, capture_output=True)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('не завершено', blocked.stderr)
+            res2 = _run_bootstrap(dist, h2, ['--yes', '--activate-soul', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertTrue((prof2 / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            self.assertFalse((h2 / 'profiles' / '.hermes-assistant.install-txn.json').exists())
+
+    def test_a2_source_tree_ancestor_and_docs_symlinks_rejected(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            m1 = work / 'm1'
+            m1.mkdir()
+            secret = work / 'secret.txt'
+            secret.write_text('SYNTHETIC-SECRET\n', encoding='utf-8')
+
+            # 1. dist/skills is a symlink to external tree containing hermes-assistant
+            ext_skills = work / 'ext_skills'
+            _write_dist(work / 'ext_root', '0.2.6', lock_text='pkg==1.0\n')
+            shutil.move(str(work / 'ext_root' / 'skills'), str(ext_skills))
+            (ext_skills / 'hermes-assistant' / 'leaked.txt').write_text('SYNTHETIC-SECRET\n', encoding='utf-8')
+            d1 = work / 'd1'
+            d1.mkdir()
+            (d1 / 'distribution.yaml').write_text('name: hermes-assistant\nversion: "0.2.6"\n', encoding='utf-8')
+            (d1 / 'SOUL.md.template').write_text('# SOUL\n', encoding='utf-8')
+            (d1 / 'skills').symlink_to(ext_skills)
+            p1 = _seed_v1_profile(work / 'h1', m1)
+            with self.assertRaisesRegex(ValueError, 'ссылк'):
+                bootstrap.sync_distribution(d1, p1)
+            self.assertFalse((p1 / 'skills' / 'hermes-assistant' / 'leaked.txt').exists())
+
+            # 2. dist/docs/leak is a symlink
+            d2 = work / 'd2'
+            _write_dist(d2, '0.2.6', lock_text='pkg==1.0\n')
+            (d2 / 'docs').mkdir()
+            (d2 / 'docs' / 'leak.md').symlink_to(secret)
+            p2 = _seed_v1_profile(work / 'h2', m1)
+            with self.assertRaisesRegex(ValueError, 'ссылк'):
+                bootstrap.sync_distribution(d2, p2)
+
+            # 3. Symlink ancestor above dist/
+            real_parent = work / 'real_parent'
+            _write_dist(real_parent / 'dist', '0.2.6', lock_text='pkg==1.0\n')
+            sym_parent = work / 'sym_parent'
+            sym_parent.symlink_to(real_parent)
+            res3 = _run_bootstrap(sym_parent / 'dist', work / 'h3', ['--yes'])
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn('ссылк', res3.stderr)
+
+    def test_a3_no_journal_prev_999_fails_safe_without_overwriting_manifest(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            m1 = work / 'm1'
+            m1.mkdir()
+            home = work / 'h'
+            profile = _seed_v1_profile(home, m1)
+            orig_dist = (profile / 'distribution.yaml').read_text(encoding='utf-8')
+            (profile / '.assistant-venv' / '.ready').unlink()
+            (profile / '.distribution.yaml.prev.999').write_text('STALE\n', encoding='utf-8')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.6', lock_text='pkg==1.0\n')
+
+            res = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('без журнала транзакции', res.stderr)
+            self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_dist)
+
+    def test_a4_txn_schema_rejects_bool_float_version_and_extra_keys(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            m1 = work / 'm1'
+            m1.mkdir()
+            base_txn = {
+                'version': 1, 'pid': 123, 'state': 'in_progress',
+                'had_skill': True, 'had_dist': True, 'had_venv': True,
+                'had_models_path': True, 'had_soul': False,
+                'skill_backup': '.hermes-assistant.prev.123',
+                'dist_backup': '.distribution.yaml.prev.123',
+                'venv_backup': '.assistant-venv.prev.123',
+                'models_backup': '.models-path.prev.123',
+            }
+            bad_variants = [
+                {**base_txn, 'version': True},
+                {**base_txn, 'version': 1.0},
+                {**base_txn, 'pid': True},
+                {**base_txn, 'had_dist': 1},
+                {**base_txn, 'extra': 'nope'},
+            ]
+            for idx, bad in enumerate(bad_variants):
+                home = work / f'h_{idx}'
+                profile = _seed_v1_profile(home, m1)
+                orig_dist = (profile / 'distribution.yaml').read_text(encoding='utf-8')
+                (profile / '.distribution.yaml.prev.123').write_text('STALE\n', encoding='utf-8')
+                (profile / '.upgrade-txn.json').write_text(json.dumps(bad) + '\n', encoding='utf-8')
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    bootstrap._recover_orphaned_backups(profile)
+                self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_dist)
+
+    def test_a5_missing_models_dir_rejected_by_bootstrap_and_launcher(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.6', lock_text='pkg==1.0\n')
+            home = work / 'hermes'
+            missing = work / 'does-not-exist'
+
+            res = _run_bootstrap(dist, home, ['--yes', '--models-dir', str(missing)])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('не существует', res.stderr)
+
+            m1 = work / 'm1'
+            m1.mkdir()
+            prof = _seed_v1_profile(home, m1)
+            launcher = prof / 'skills' / 'hermes-assistant' / 'assistant'
+            env_bad = {**os.environ, 'HERMES_ASSISTANT_MODELS': str(missing)}
+            r_env = subprocess.run(['sh', str(launcher), 'models-dir'], env=env_bad, text=True, capture_output=True)
+            self.assertNotEqual(r_env.returncode, 0)
+            self.assertIn('не найден', r_env.stderr)
+
+            shutil.rmtree(m1)
+            env_clean = {k: v for k, v in os.environ.items() if k != 'HERMES_ASSISTANT_MODELS'}
+            r_file = subprocess.run(['sh', str(launcher), 'models-dir'], env=env_clean, text=True, capture_output=True)
+            self.assertNotEqual(r_file.returncode, 0)
+            self.assertIn('не найден', r_file.stderr)
 
 
 class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
@@ -1060,7 +1257,7 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
 
     def test_commit_pin_rejects_hidden_flags_and_exports_clean_archive(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             fake_bin = work / 'bin'
             self._make_fake_bin(fake_bin)
             repo = work / 'repo'
@@ -1122,7 +1319,7 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
 
     def test_install_sh_rejects_profile_symlink_early(self):
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             fake_bin = work / 'bin'
             self._make_fake_bin(fake_bin)
             home = work / 'hermes_home'
@@ -1150,7 +1347,7 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
         import hashlib
 
         with TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp).resolve()
             models_dir = work / 'models'
             models_dir.mkdir()
             src_payload = work / 'payload.bin'
@@ -1168,16 +1365,17 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
             (models_dir / 'sub' / 'model.bin.part').symlink_to(sentinel_sym)
             (models_dir / 'sub' / 'hard.bin.part').hardlink_to(sentinel_hard)
 
-            # Extract download() and helpers from install.sh and run with real bash + curl file:// URL
+            # Extract manifest_sha() and download() from install.sh and run with real bash + curl file:// URL
             install_lines = (ROOT / 'install.sh').read_text(encoding='utf-8').splitlines()
-            start_idx = next(i for i, l in enumerate(install_lines) if l.startswith('reject_symlink()'))
+            start_idx = next(i for i, l in enumerate(install_lines) if l.startswith('manifest_sha()'))
             end_idx = next(i for i, l in enumerate(install_lines) if l.startswith('model_file_ok()'))
             funcs = '\n'.join(install_lines[start_idx:end_idx])
             script = (
                 'set -euo pipefail\n'
                 'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'PY="{sys.executable}"\n'
+                f'SRC="{ROOT}"\n'
                 f'MODELS_DIR="{models_dir}"\n'
-                'DOWNLOAD_TMP=""\n'
                 f'{funcs}\n'
                 f'download "file://{src_payload}" "{dest}" "{expected_sha}"\n'
                 f'download "file://{src_payload}" "{models_dir / "sub" / "hard.bin"}" "{expected_sha}"\n'
@@ -1195,8 +1393,9 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
             bad_script = (
                 'set -euo pipefail\n'
                 'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'PY="{sys.executable}"\n'
+                f'SRC="{ROOT}"\n'
                 f'MODELS_DIR="{models_dir}"\n'
-                'DOWNLOAD_TMP=""\n'
                 f'{funcs}\n'
                 f'download "file://{src_payload}" "{sym_dest}" "{expected_sha}"\n'
             )
@@ -1210,8 +1409,9 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
             sha_script = (
                 'set -euo pipefail\n'
                 'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'PY="{sys.executable}"\n'
+                f'SRC="{ROOT}"\n'
                 f'MODELS_DIR="{models_dir}"\n'
-                'DOWNLOAD_TMP=""\n'
                 f'{funcs}\n'
                 f'download "file://{src_payload}" "{wrong_dest}" "{"0" * 64}"\n'
             )
@@ -1220,6 +1420,67 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
             self.assertIn('Контрольная сумма', sha_res.stderr)
             self.assertFalse(wrong_dest.exists())
             self.assertEqual(list((models_dir / 'sub').glob('.download.*')), [])
+
+    def test_b1_download_rejects_symlink_ancestor_above_models_dir(self):
+        import hashlib
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            real_base = work / 'real_base'
+            real_base.mkdir()
+            sym_base = work / 'sym_base'
+            sym_base.symlink_to(real_base)
+            payload = work / 'payload.bin'
+            payload.write_bytes(b'abc\n')
+            sha = hashlib.sha256(b'abc\n').hexdigest()
+
+            target = sym_base / 'models' / 'sub' / 'file.bin'
+            res = subprocess.run(
+                [sys.executable, str(ROOT / 'safe_fetch.py'), 'download', f'file://{payload}', str(target), sha],
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('ссылк', res.stderr)
+            self.assertFalse((real_base / 'models').exists())
+
+    def test_b2_download_parent_swap_race_detected_and_blocked(self):
+        import hashlib
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            models_dir = work / 'models'
+            models_dir.mkdir()
+            evil_dir = work / 'evil'
+            evil_dir.mkdir()
+            swapped_old = work / 'swapped_old'
+            fake_bin = work / 'fake_bin'
+            fake_bin.mkdir()
+
+            payload = b'valid-model-payload\n'
+            sha = hashlib.sha256(payload).hexdigest()
+            payload_file = work / 'payload.bin'
+            payload_file.write_bytes(payload)
+
+            fake_curl = fake_bin / 'curl'
+            fake_curl.write_text(
+                f'#!/bin/sh\n'
+                f'mv "{models_dir}" "{swapped_old}"\n'
+                f'mv "{evil_dir}" "{models_dir}"\n'
+                f'cat "{payload_file}"\n',
+                encoding='utf-8',
+            )
+            os.chmod(fake_curl, 0o755)
+
+            env = {**os.environ, 'PATH': f'{fake_bin}:/usr/bin:/bin'}
+            dest = models_dir / 'model.bin'
+            res = subprocess.run(
+                [sys.executable, str(ROOT / 'safe_fetch.py'), 'download', 'https://example.invalid/m', str(dest), sha],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('подменён', res.stderr)
+            self.assertEqual(list(models_dir.iterdir()), [])
+            self.assertEqual(list(swapped_old.iterdir()), [])
 
 
 if __name__ == '__main__':
