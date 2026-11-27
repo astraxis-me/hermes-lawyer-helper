@@ -8,8 +8,19 @@ import wave
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 SAMPLE_RATE = 16_000
+GIGAAM_SHORT_LIMIT = 30.0
+GIGAAM_REQUIRED_FILES = (
+    "config.json",
+    "modeling_gigaam.py",
+    "model.safetensors",
+    "e2e_tokenizer.model",
+    "raw_tokenizer.model",
+    "vad.safetensors",
+    "vad_config.json",
+)
 _EPS = 1e-9
 
 
@@ -154,6 +165,60 @@ def _recognize(samples, path: Path, threads: int, language: str | None):
     return info, metadata, words
 
 
+def _recognize_gigaam(
+    audio_path: Path,
+    duration: float,
+    path: Path,
+    threads: int,
+    language: str | None,
+    longform: bool,
+):
+    try:
+        import torch
+        from transformers import AutoModel
+    except ImportError as exc:
+        raise RuntimeError("torch and transformers are required for GigaAM; see README.md") from exc
+
+    torch.set_num_threads(threads)
+    model = AutoModel.from_pretrained(
+        str(path),
+        trust_remote_code=True,
+        local_files_only=True,
+        device="cpu",
+    )
+    model.eval()
+    metadata, words = [], []
+    use_longform = longform or duration > GIGAAM_SHORT_LIMIT
+    if use_longform:
+        raw = model.transcribe_longform(str(audio_path), word_timestamps=True)
+        head = raw["e2e"] if isinstance(raw, dict) else raw
+        for seg in head.segments:
+            start = max(0.0, float(seg.start))
+            end = max(start, float(seg.end))
+            _check_interval(start, end)
+            begin = len(words)
+            for w in seg.words or ():
+                ws = max(0.0, float(w.start))
+                we = max(ws, float(w.end))
+                words.append(Word(ws, we, w.text, None))
+            metadata.append((start, end, seg.text, begin, len(words)))
+    else:
+        raw = model.transcribe(str(audio_path), word_timestamps=True)
+        head = raw["e2e"] if isinstance(raw, dict) else raw
+        begin = len(words)
+        for w in head.words or ():
+            ws = max(0.0, float(w.start))
+            we = max(ws, float(w.end))
+            words.append(Word(ws, we, w.text, None))
+        if head.text or words:
+            seg_start = words[0].start if words else 0.0
+            seg_end = max(seg_start, words[-1].end if words else duration)
+            _check_interval(seg_start, seg_end)
+            metadata.append((seg_start, seg_end, head.text, begin, len(words)))
+    info = SimpleNamespace(language=language or "ru", language_probability=None)
+    return info, metadata, words
+
+
 def _diarize(sherpa, samples, segmentation: Path, embedding: Path, threads: int,
              num_speakers: int | None, cluster_threshold: float) -> list[Turn]:
     config = sherpa.OfflineSpeakerDiarizationConfig(
@@ -179,10 +244,18 @@ def _diarize(sherpa, samples, segmentation: Path, embedding: Path, threads: int,
 
 
 def run(
-    audio: str | Path, whisper_model: str | Path, *,
-    segmentation_model: str | Path | None = None, embedding_model: str | Path | None = None,
-    language: str | None = None, threads: int = 2, num_speakers: int | None = None,
+    audio: str | Path,
+    whisper_model: str | Path | None = None,
+    *,
+    engine: str | None = None,
+    model_dir: str | Path | None = None,
+    segmentation_model: str | Path | None = None,
+    embedding_model: str | Path | None = None,
+    language: str | None = None,
+    threads: int = 2,
+    num_speakers: int | None = None,
     cluster_threshold: float = 0.5,
+    longform: bool = False,
 ) -> dict:
     """Return JSON-ready transcription for a local WAV; omit both ONNX files for ASR only."""
     if (segmentation_model is None) != (embedding_model is None):
@@ -191,24 +264,45 @@ def run(
         raise ValueError("threads and known speaker count must be positive integers")
     if not 0 < cluster_threshold <= 1:
         raise ValueError("cluster threshold must be in (0, 1]")
-    model = Path(whisper_model).expanduser().resolve()
-    # A local directory alone is insufficient: WhisperModel can fetch a missing tokenizer.
-    for name in ("config.json", "model.bin", "tokenizer.json"):
-        _file(model / name)
-    if not any(p.is_file() and p.stat().st_size for p in
-               (model / "vocabulary.txt", model / "vocabulary.json")):
-        raise ValueError(f"expected local vocabulary.txt or vocabulary.json in {model}")
+    if engine is None:
+        engine = "whisper" if (model_dir is None and whisper_model is not None) else "gigaam"
+    if engine not in ("gigaam", "whisper"):
+        raise ValueError(f"unsupported ASR engine: {engine!r}")
+    if engine == "whisper":
+        raw_model = model_dir if model_dir is not None else whisper_model
+        if raw_model is None:
+            raise ValueError("provide whisper_model or model_dir for engine='whisper'")
+        model = Path(raw_model).expanduser().resolve()
+        # A local directory alone is insufficient: WhisperModel can fetch a missing tokenizer.
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            _file(model / name)
+        if not any(p.is_file() and p.stat().st_size for p in
+                   (model / "vocabulary.txt", model / "vocabulary.json")):
+            raise ValueError(f"expected local vocabulary.txt or vocabulary.json in {model}")
+    else:
+        if model_dir is None and whisper_model is not None:
+            raise ValueError("use model_dir for engine='gigaam' or set engine='whisper'")
+        if model_dir is None:
+            raise ValueError("provide model_dir for engine='gigaam'")
+        model = Path(model_dir).expanduser().resolve()
+        for name in GIGAAM_REQUIRED_FILES:
+            _file(model / name)
     diar_models = None
     if segmentation_model is not None and embedding_model is not None:
         diar_models = (_file(segmentation_model), _file(embedding_model))
-    samples = _read_wav(audio)
+    audio_path = _file(audio)
+    samples = _read_wav(audio_path)
+    duration = len(samples) / SAMPLE_RATE
     if diar_models is not None:
         # Fail early if the requested engine is missing; never silently fall back to ASR-only.
         try:
             import sherpa_onnx as sherpa
         except ImportError as exc:
             raise RuntimeError("sherpa-onnx is required for diarization; see README.md") from exc
-    info, segments, words = _recognize(samples, model, threads, language)
+    if engine == "gigaam":
+        info, segments, words = _recognize_gigaam(audio_path, duration, model, threads, language, longform)
+    else:
+        info, segments, words = _recognize(samples, model, threads, language)
     turns = []
     if diar_models is None:
         attribution = [Attribution(w, "not_requested") for w in words]
@@ -222,9 +316,10 @@ def run(
 
     return {
         "schema_version": 1,
-        "duration": len(samples) / SAMPLE_RATE,
+        "engine": engine,
+        "duration": duration,
         "language": info.language,
-        "language_probability": float(info.language_probability),
+        "language_probability": None if info.language_probability is None else float(info.language_probability),
         "diarization_status": "not_requested" if diar_models is None else "completed",
         "speaker_turns": [asdict(t) for t in turns],
         "segments": [{"start": start, "end": end, "text": text,
@@ -236,24 +331,43 @@ def run(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", type=Path, help="local mono 16 kHz signed-16-bit PCM WAV")
-    parser.add_argument("--whisper-model", required=True, type=Path, help="local CTranslate2 directory")
+    parser.add_argument("--engine", choices=("gigaam", "whisper"), default=None,
+                        help="ASR engine: gigaam (default) or whisper (fallback)")
+    parser.add_argument("--model-dir", type=Path, help="local ASR model directory (GigaAM-v4 by default)")
+    parser.add_argument("--whisper-model", type=Path,
+                        help="local CTranslate2 Whisper directory (fallback for --engine whisper)")
     parser.add_argument("--segmentation-model", type=Path, help="local pyannote segmentation ONNX")
     parser.add_argument("--embedding-model", type=Path, help="local speaker embedding ONNX")
     parser.add_argument("--transcribe-only", action="store_true", help="skip diarization explicitly")
-    parser.add_argument("--language", help="Whisper language code; default: auto-detect")
+    parser.add_argument("--longform", action="store_true",
+                        help="force GigaAM VAD longform mode even for audio <= 30 s")
+    parser.add_argument("--language", help="ASR language code (Whisper auto-detects; GigaAM defaults to ru)")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--num-speakers", type=int, help="known speaker count; default: automatic")
     parser.add_argument("--cluster-threshold", type=float, default=0.5)
     args = parser.parse_args(argv)
+    engine = (
+        "whisper"
+        if args.engine is None and args.whisper_model is not None and args.model_dir is None
+        else (args.engine or "gigaam")
+    )
+    if engine == "gigaam":
+        if args.whisper_model is not None:
+            parser.error("--whisper-model cannot be used with --engine gigaam; pass --model-dir or --engine whisper")
+        if args.model_dir is None:
+            parser.error("provide --model-dir for GigaAM-v4, or pass --engine whisper --whisper-model ...")
+    elif args.whisper_model is None and args.model_dir is None:
+        parser.error("provide --whisper-model (or --model-dir) for --engine whisper")
     if args.transcribe_only:
         if any(x is not None for x in (args.segmentation_model, args.embedding_model, args.num_speakers)):
             parser.error("--transcribe-only cannot be combined with diarization models or --num-speakers")
     elif args.segmentation_model is None or args.embedding_model is None:
         parser.error("provide both diarization models, or explicitly pass --transcribe-only")
     try:
-        result = run(args.audio, args.whisper_model, segmentation_model=args.segmentation_model,
-                     embedding_model=args.embedding_model, language=args.language, threads=args.threads,
-                     num_speakers=args.num_speakers, cluster_threshold=args.cluster_threshold)
+        result = run(args.audio, args.whisper_model, engine=engine, model_dir=args.model_dir,
+                     segmentation_model=args.segmentation_model, embedding_model=args.embedding_model,
+                     language=args.language, threads=args.threads, num_speakers=args.num_speakers,
+                     cluster_threshold=args.cluster_threshold, longform=args.longform)
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     except (ImportError, ValueError, OSError, EOFError, wave.Error, RuntimeError) as exc:
         parser.exit(1, f"speech: {exc}\n")

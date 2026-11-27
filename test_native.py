@@ -19,10 +19,14 @@ LINES = [
 ]
 
 
-def verify_models(models, diarization_only):
-    for row in (ROOT / 'models.sha256').read_text().splitlines():
+def verify_models(models, diarization_only, engine):
+    rows = (ROOT / 'models.sha256').read_text().splitlines()
+    if engine == 'whisper':
+        rows = [r for r in rows if not r.split(maxsplit=1)[1].startswith('gigaam-v4/')]
+        rows += (ROOT / 'models-whisper.sha256').read_text().splitlines()
+    for row in rows:
         expected, rel = row.split(maxsplit=1)
-        if diarization_only and rel.startswith('whisper-small/'):
+        if diarization_only and rel.startswith(('gigaam-v4/', 'whisper-small/')):
             continue
         with (models / rel).open('rb') as f:
             actual = hashlib.file_digest(f, 'sha256').hexdigest()
@@ -55,10 +59,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('launcher', type=Path)
     parser.add_argument('model_dir', type=Path)
-    parser.add_argument('--diarization-only', action='store_true', help='test native Sherpa even without Whisper')
+    parser.add_argument('--engine', choices=('gigaam', 'whisper'), default='gigaam')
+    parser.add_argument('--diarization-only', action='store_true', help='test native Sherpa even without ASR')
     args = parser.parse_args()
     models = args.model_dir.resolve()
-    verify_models(models, args.diarization_only)
+    verify_models(models, args.diarization_only, args.engine)
     launcher = args.launcher.resolve()
     with TemporaryDirectory(prefix='assistant speech ', dir=os.environ.get('TMPDIR')) as tmp:
         wav, midpoints, duration = fixture(Path(tmp))
@@ -75,10 +80,16 @@ def main():
                 launcher.parent / 'speech', wav, models / SEGMENT, models / EMBED]))
             turns = result
         else:
+            asr_args = (
+                ['--engine', 'whisper', '--whisper-model', models / 'whisper-small', '--language', 'en']
+                if args.engine == 'whisper' else
+                ['--engine', 'gigaam', '--model-dir', models / 'gigaam-v4']
+            )
             result = json.loads(subprocess.check_output([
-                'sh', launcher, 'speech', wav, '--whisper-model', models / 'whisper-small',
+                'sh', launcher, 'speech', wav, *asr_args,
                 '--segmentation-model', models / SEGMENT, '--embedding-model', models / EMBED,
-                '--num-speakers', '2', '--language', 'en']))
+                '--num-speakers', '2']))
+            assert result['engine'] == args.engine, result['engine']
             assert result['diarization_status'] == 'completed', result['diarization_status']
             assert abs(result['duration'] - duration) < .01
             turns = result['speaker_turns']

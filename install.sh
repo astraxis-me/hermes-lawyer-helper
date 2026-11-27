@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Цифровой помощник Hermes 0.1.2 — установщик для Linux x86-64 (Ubuntu/Debian).
+# Цифровой помощник Hermes 0.2.0 — установщик для Linux x86-64 (Ubuntu/Debian).
 #
-#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.2/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.0/install.sh | bash
 # или
-#   git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
+#   git clone --branch v0.2.0 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
 #
 # Что делает: ставит системные пакеты (apt, нужен sudo), Python 3.11 (через uv, если своего нет),
-# скачивает модели речи (~533 МБ) и проверяет их SHA-256, ставит профиль Hermes «hermes-assistant»
+# скачивает модели речи (GigaAM-v4 + разметка голосов, ~495 МБ) и проверяет их SHA-256, ставит профиль Hermes «hermes-assistant»
 # рядом с вашим основным (основной профиль не трогает) и запускает самопроверку.
 # Можно запускать повторно: готовое пропускается. Ключи и пароли не нужны.
 set -euo pipefail
 
 REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
-REPO_REF="${HERMES_ASSISTANT_REF:-v0.1.2}"
+REPO_REF="${HERMES_ASSISTANT_REF:-v0.2.0}"
 REPO_COMMIT="${HERMES_ASSISTANT_COMMIT:-}"
 UV_VERSION="0.13.10"
 UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
@@ -20,12 +20,13 @@ UV_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
 PROFILE_NAME="hermes-assistant"
 MODELS_DIR="${HERMES_ASSISTANT_MODELS:-${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models}"
 HF_BASE="${HF_ENDPOINT:-https://huggingface.co}"
+GIGAAM_REV="9fe3ebf50c9e0cce5eed60d546938632238b6a96"
 WHISPER_REV="536b0662742c02347bc0e980a01041f333bce120"
 SEG_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
 SEG_SHA="24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
 EMB_NAME="3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 EMB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$EMB_NAME"
-SKIP_APT=0; SKIP_MODELS=0; SKIP_HERMES=0; SKIP_TEST=0
+SKIP_APT=0; SKIP_MODELS=0; SKIP_HERMES=0; SKIP_TEST=0; WITH_WHISPER=0
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -36,6 +37,7 @@ usage() {
     cat << 'USAGE'
 Использование: install.sh [параметры]
   --models-dir ПУТЬ   куда класть модели речи (по умолчанию ~/.local/share/hermes-assistant/models)
+  --with-whisper      дополнительно скачать запасную модель Whisper small (~484 МБ)
   --skip-apt          не ставить системные пакеты (всё уже есть)
   --skip-models       не скачивать модели (расшифровка речи не заработает, OCR — да)
   --no-hermes         не ставить профиль Hermes (только окружение и проверка; для тестов)
@@ -47,6 +49,7 @@ USAGE
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --models-dir) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--models-dir требует непустой путь"; MODELS_DIR="$2"; shift 2 ;;
+        --with-whisper) WITH_WHISPER=1; shift ;;
         --skip-apt) SKIP_APT=1; shift ;;
         --skip-models) SKIP_MODELS=1; shift ;;
         --no-hermes) SKIP_HERMES=1; shift ;;
@@ -121,8 +124,8 @@ if [ ! -f "$SRC/distribution.yaml" ] || [ ! -f "$SRC/models.sha256" ]; then die 
 info "Файлы: $SRC"
 
 # ---------------------------------------------------------------- 3. apt
-say "3/7 Системные пакеты (Tesseract rus+eng, Poppler, FFmpeg)"
-PKGS="tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg fonts-dejavu-core bzip2 curl ca-certificates"
+say "3/7 Системные пакеты (Tesseract rus+eng, Poppler, FFmpeg, libsndfile1)"
+PKGS="tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg libsndfile1 fonts-dejavu-core bzip2 curl ca-certificates"
 if [ "$SKIP_APT" -eq 1 ]; then
     info "Пропускаю (--skip-apt)"
 else
@@ -191,7 +194,7 @@ if [ -z "$PY" ]; then
 fi
 
 # ---------------------------------------------------------------- 5. модели
-say "5/7 Модели речи (~533 МБ, один раз)"
+say "5/7 Модели речи (GigaAM-v4 + разметка голосов, ~495 МБ, один раз)"
 download() { # url dest
     local url="$1" dest="$2"
     mkdir -p "$(dirname "$dest")"
@@ -204,25 +207,30 @@ download() { # url dest
     mv -f "$dest.part" "$dest"
 }
 model_file_ok() {
-    local rel="$1"
+    local rel="$1" manifest="${2:-$SRC/models.sha256}"
     [ -s "$MODELS_DIR/$rel" ] || return 1
-    (cd "$MODELS_DIR" && awk -v r="$rel" '$2 == r { print }' "$SRC/models.sha256" | sha256sum -c --quiet >/dev/null 2>&1)
+    (cd "$MODELS_DIR" && awk -v r="$rel" '$2 == r { print }' "$manifest" | sha256sum -c --quiet >/dev/null 2>&1)
 }
 models_ok() { (cd "$MODELS_DIR" 2>/dev/null && sha256sum -c --quiet "$SRC/models.sha256" >/dev/null 2>&1); }
+whisper_ok() { (cd "$MODELS_DIR" 2>/dev/null && sha256sum -c --quiet "$SRC/models-whisper.sha256" >/dev/null 2>&1); }
+check_free_space() {
+    local min_kb="$1" avail_kb
+    avail_kb="$(df -Pk "$(dirname "$MODELS_DIR")" 2>/dev/null | awk 'NR==2{print $4}' || true)"
+    if [ -z "$avail_kb" ]; then mkdir -p "$MODELS_DIR"; avail_kb="$(df -Pk "$MODELS_DIR" | awk 'NR==2{print $4}')"; fi
+    [ "${avail_kb:-0}" -ge "$min_kb" ] || die "Мало места на диске (нужно ~$((min_kb/1000)) МБ, свободно $((avail_kb/1024)) МБ)."
+}
 if [ "$SKIP_MODELS" -eq 1 ]; then
     info "Пропускаю (--skip-models). Расшифровка речи не заработает, пока модели не скачаны."
 elif models_ok; then
     info "Модели уже на месте и проверены: $MODELS_DIR"
 else
-    avail_kb="$(df -Pk "$(dirname "$MODELS_DIR")" 2>/dev/null | awk 'NR==2{print $4}' || true)"
-    if [ -z "$avail_kb" ]; then mkdir -p "$MODELS_DIR"; avail_kb="$(df -Pk "$MODELS_DIR" | awk 'NR==2{print $4}')"; fi
-    [ "${avail_kb:-0}" -ge 2000000 ] || die "Мало места на диске (нужно ~2 ГБ, свободно $((avail_kb/1024)) МБ)."
-    mkdir -p "$MODELS_DIR/whisper-small"
-    info "Whisper small (Systran/faster-whisper-small, ревизия ${WHISPER_REV:0:7}), основной файл ~484 МБ"
-    for f in config.json tokenizer.json vocabulary.txt model.bin; do
-        if ! model_file_ok "whisper-small/$f"; then
-            rm -f "$MODELS_DIR/whisper-small/$f"
-            download "$HF_BASE/Systran/faster-whisper-small/resolve/$WHISPER_REV/$f" "$MODELS_DIR/whisper-small/$f"
+    check_free_space 3500000
+    mkdir -p "$MODELS_DIR/gigaam-v4"
+    info "GigaAM-v4 (ai-sage/GigaAM-v4, ревизия rnnt ${GIGAAM_REV:0:7}), ~469 МБ"
+    for f in config.json modeling_gigaam.py model.safetensors e2e_tokenizer.model raw_tokenizer.model vad.safetensors vad_config.json; do
+        if ! model_file_ok "gigaam-v4/$f"; then
+            rm -f "$MODELS_DIR/gigaam-v4/$f"
+            download "$HF_BASE/ai-sage/GigaAM-v4/resolve/$GIGAAM_REV/$f" "$MODELS_DIR/gigaam-v4/$f"
         fi
     done
     if ! model_file_ok "sherpa-onnx-pyannote-segmentation-3-0/model.onnx"; then
@@ -245,6 +253,27 @@ else
     else
         (cd "$MODELS_DIR" && { sha256sum -c "$SRC/models.sha256" || true; }) >&2
         die "Контрольные суммы моделей не совпали (файлы повреждены или заменены). Удалите $MODELS_DIR и запустите снова."
+    fi
+fi
+if [ "$SKIP_MODELS" -eq 0 ] && [ "$WITH_WHISPER" -eq 1 ]; then
+    if whisper_ok; then
+        info "Запасная модель Whisper small уже на месте и проверена."
+    else
+        check_free_space 1000000
+        mkdir -p "$MODELS_DIR/whisper-small"
+        info "Запасная модель Whisper small (Systran/faster-whisper-small, ревизия ${WHISPER_REV:0:7}), ~484 МБ"
+        for f in config.json tokenizer.json vocabulary.txt model.bin; do
+            if ! model_file_ok "whisper-small/$f" "$SRC/models-whisper.sha256"; then
+                rm -f "$MODELS_DIR/whisper-small/$f"
+                download "$HF_BASE/Systran/faster-whisper-small/resolve/$WHISPER_REV/$f" "$MODELS_DIR/whisper-small/$f"
+            fi
+        done
+        if whisper_ok; then
+            info "Контрольные суммы Whisper small совпали."
+        else
+            (cd "$MODELS_DIR" && { sha256sum -c "$SRC/models-whisper.sha256" || true; }) >&2
+            die "Контрольные суммы Whisper small не совпали."
+        fi
     fi
 fi
 

@@ -1,7 +1,7 @@
 ---
 name: hermes-assistant
 description: Цифровой помощник Hermes — локальная расшифровка аудио и видео (с разметкой голосов) и распознавание текста со сканов и фото документов (OCR). Handle transcription, diarization, and OCR safely.
-version: 0.1.2
+version: 0.2.0
 metadata:
   hermes:
     tags: [transcription, diarization, ocr, documents]
@@ -13,21 +13,21 @@ Use for authorized audio or video transcription, anonymous speaker labeling, and
 
 ## Run the installed tools
 
-Locate the launcher `assistant` that sits next to this SKILL.md. Normally it is `$HERMES_HOME/skills/hermes-assistant/assistant` when the active profile is `hermes-assistant`, or `~/.hermes/profiles/hermes-assistant/skills/hermes-assistant/assistant` when this skill is used from another profile or via `skills.external_dirs`. If neither exists, ask the operator for the path (`hermes profile show hermes-assistant`). Do not look through other profiles. Invoke the launcher by absolute path; paths to input and output are independent of the current directory. Speech models are in the directory printed by `sh "$kit" models-dir` (they contain `whisper-small/`, `sherpa-onnx-pyannote-segmentation-3-0/model.onnx` and `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx`). Example:
+Locate the launcher `assistant` that sits next to this SKILL.md. Normally it is `$HERMES_HOME/skills/hermes-assistant/assistant` when the active profile is `hermes-assistant`, or `~/.hermes/profiles/hermes-assistant/skills/hermes-assistant/assistant` when this skill is used from another profile or via `skills.external_dirs`. If neither exists, ask the operator for the path (`hermes profile show hermes-assistant`). Do not look through other profiles. Invoke the launcher by absolute path; paths to input and output are independent of the current directory. Speech models are in the directory printed by `sh "$kit" models-dir` (default ASR is `gigaam-v4/`, plus diarization `sherpa-onnx-pyannote-segmentation-3-0/model.onnx` and `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx`; optional fallback `whisper-small/` if installed with `--with-whisper`). Example:
 
 ```sh
 kit="$HERMES_HOME/skills/hermes-assistant/assistant"   # or the ~/.hermes/profiles/hermes-assistant/... path
 models=$(sh "$kit" models-dir)
-whisper_dir="$models/whisper-small"
+gigaam_dir="$models/gigaam-v4"
 segmentation_onnx="$models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
 embedding_onnx="$models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 sh "$kit" ocr "$input" --out-dir "$new_output_dir" --lang rus+eng --pdf
-sh "$kit" speech "$wav" --whisper-model "$whisper_dir" \
+sh "$kit" speech "$wav" --model-dir "$gigaam_dir" \
   --segmentation-model "$segmentation_onnx" --embedding-model "$embedding_onnx" \
   > "$new_transcript_json"
 ```
 
-Use an authorized private job directory and a new transcript path (`set -C` before redirecting to refuse overwrite); on failure do not treat an empty file as a result. For speech the WAV must be mono 16 kHz signed-16-bit PCM; if needed convert locally with ffmpeg: `ffmpeg -nostdin -v error -i INPUT -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le OUTPUT.wav` (to a new file; the original stays untouched). `--transcribe-only` skips diarization explicitly. OCR exit `3` means a partial or empty result, not success. Consult the `speech/README.md` and `documents/README.md` alongside the launcher for options. Do not install dependencies, fetch weights, or read raw extracted content into an unapproved inference/logging path during a transcription or OCR job.
+Use an authorized private job directory and a new transcript path (`set -C` before redirecting to refuse overwrite); on failure do not treat an empty file as a result. For speech the WAV must be mono 16 kHz signed-16-bit PCM; if needed convert locally with ffmpeg: `ffmpeg -nostdin -v error -i INPUT -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le OUTPUT.wav` (to a new file; the original stays untouched). Default ASR (`--engine gigaam`) uses `model.transcribe()` up to 30 s and automatically switches to `transcribe_longform(word_timestamps=True)` (with GigaAM VAD segmentation) above 30 s; pass `--longform` to force longform segmentation on shorter files. For Whisper small fallback (if `whisper-small/` is provisioned), pass `--engine whisper --whisper-model "$models/whisper-small"`. `--transcribe-only` skips diarization explicitly. OCR exit `3` means a partial or empty result, not success. Consult the `speech/README.md` and `documents/README.md` alongside the launcher for options. Do not install dependencies, fetch weights, or read raw extracted content into an unapproved inference/logging path during a transcription or OCR job.
 
 ## Before processing
 

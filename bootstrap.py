@@ -165,7 +165,8 @@ def main():
             subprocess.run([sys.executable, '-I', '-m', 'venv', runtime], check=True)
             pip = [py, '-I', '-m', 'pip', '--isolated', '--no-cache-dir', '--disable-pip-version-check']
             source = (['--no-index', '--find-links', str(args.wheelhouse.resolve())] if args.wheelhouse else
-                      ['--index-url', 'https://pypi.org/simple'])
+                      ['--index-url', 'https://pypi.org/simple',
+                       '--extra-index-url', 'https://download.pytorch.org/whl/cpu'])
             pip_env = {**os.environ, 'PIP_CONFIG_FILE': os.devnull}
             subprocess.run([*pip, 'install', '--require-hashes', '--only-binary=:all:', *source,
                             '-r', lockfile], env=pip_env, check=True)

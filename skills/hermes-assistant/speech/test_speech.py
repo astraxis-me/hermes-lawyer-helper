@@ -185,3 +185,160 @@ class NativeIntegrationTest(unittest.TestCase):
         words = [w for segment in result["segments"] for w in segment["words"]]
         self.assertTrue(any(w["end"] > w["start"] for w in words))
         self.assertTrue(any(w["status"] == "assigned" and w["speaker"] in labels for w in words))
+
+
+class GigaAMTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np  # Keep C extension in sys.modules across patch.dict snapshots.
+        self._np = np
+        directory = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.wav = self.root / "fixture.wav"
+        with wave.open(str(self.wav), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            out.writeframes(struct.pack("<hh", -32768, 16384) * 16000)
+        self.gigaam = self.root / "gigaam-v4"
+        self.gigaam.mkdir()
+        for name in speech.GIGAAM_REQUIRED_FILES:
+            (self.gigaam / name).write_bytes(b"mock")
+        self.seg = self.root / "seg.onnx"
+        self.emb = self.root / "emb.onnx"
+        for path in (self.seg, self.emb):
+            path.write_bytes(b"mock")
+
+    def _fake_sherpa(self, turns):
+        def make_config(*, segmentation, embedding, clustering, min_duration_on, min_duration_off):
+            return NS(validate=lambda: True)
+
+        return NS(
+            OfflineSpeakerSegmentationPyannoteModelConfig=lambda *, model: NS(model=model),
+            OfflineSpeakerSegmentationModelConfig=lambda *, pyannote, provider, num_threads: NS(),
+            SpeakerEmbeddingExtractorConfig=lambda *, model, provider, num_threads: NS(),
+            FastClusteringConfig=lambda *, num_clusters, threshold: NS(),
+            OfflineSpeakerDiarizationConfig=make_config,
+            OfflineSpeakerDiarization=lambda config: NS(
+                sample_rate=16000,
+                process=lambda samples: NS(sort_by_start_time=lambda: turns),
+            ),
+        )
+
+    def test_gigaam_short_cli_with_diarization(self):
+        calls = []
+
+        class FakeModel:
+            def eval(self):
+                calls.append("eval")
+
+            def transcribe(self, wav_file, *, word_timestamps):
+                calls.append(("transcribe", wav_file, word_timestamps))
+                return {
+                    "e2e": NS(
+                        text="Раз, два. хвост",
+                        words=[
+                            NS(text="Раз,", start=0.0, end=0.5),
+                            NS(text="два.", start=0.5, end=1.0),
+                            NS(text="хвост", start=1.5, end=2.0),
+                        ],
+                    ),
+                    "raw": NS(text="раз два хвост", words=[]),
+                }
+
+            def transcribe_longform(self, wav_file, *, word_timestamps):
+                raise AssertionError("short clip should not call transcribe_longform")
+
+        def from_pretrained(path, *, trust_remote_code, local_files_only, device):
+            self.assertEqual((path, trust_remote_code, local_files_only, device),
+                             (str(self.gigaam), True, True, "cpu"))
+            return FakeModel()
+
+        fake_torch = NS(set_num_threads=lambda n: calls.append(("threads", n)))
+        fake_transformers = NS(AutoModel=NS(from_pretrained=from_pretrained))
+        fake_sherpa = self._fake_sherpa([NS(start=0, end=1.1, speaker=0), NS(start=.7, end=1.2, speaker=1)])
+        stdout = io.StringIO()
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers, "sherpa_onnx": fake_sherpa}):
+            with contextlib.redirect_stdout(stdout):
+                rc = speech.main([
+                    str(self.wav), "--model-dir", str(self.gigaam),
+                    "--segmentation-model", str(self.seg), "--embedding-model", str(self.emb),
+                    "--threads", "2", "--num-speakers", "2",
+                ])
+        self.assertEqual(rc, 0)
+        output = json.loads(stdout.getvalue())
+        self.assertEqual(output["engine"], "gigaam")
+        self.assertEqual(output["language"], "ru")
+        self.assertIsNone(output["language_probability"])
+        self.assertEqual(output["diarization_status"], "completed")
+        rows = output["segments"][0]["words"]
+        self.assertEqual([w["text"] for w in rows], ["Раз,", "два.", "хвост"])
+        self.assertEqual([w["status"] for w in rows], ["assigned", "overlap", "no_speaker"])
+        self.assertEqual([w["speaker"] for w in rows], [0, None, None])
+        self.assertIn(("threads", 2), calls)
+        self.assertIn(("transcribe", str(self.wav), True), calls)
+
+    def test_gigaam_longform_flag_and_multi_segment(self):
+        class FakeModel:
+            def eval(self):
+                pass
+
+            def transcribe(self, wav_file, *, word_timestamps):
+                raise AssertionError("--longform should call transcribe_longform")
+
+            def transcribe_longform(self, wav_file, *, word_timestamps):
+                self.assertTrue(word_timestamps)
+                return {
+                    "e2e": NS(segments=[
+                        NS(start=0.0, end=1.0, text="Привет!", words=[NS(text="Привет!", start=0.1, end=0.8)]),
+                        NS(start=1.2, end=2.0, text="Пока.", words=[NS(text="Пока.", start=1.3, end=1.9)]),
+                    ])
+                }
+
+        FakeModel.assertTrue = self.assertTrue
+        fake_torch = NS(set_num_threads=lambda n: None)
+        fake_transformers = NS(AutoModel=NS(from_pretrained=lambda *a, **kw: FakeModel()))
+        fake_sherpa = self._fake_sherpa([NS(start=0.0, end=1.1, speaker=0), NS(start=1.2, end=2.0, speaker=1)])
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers, "sherpa_onnx": fake_sherpa}):
+            output = speech.run(
+                self.wav, model_dir=self.gigaam,
+                segmentation_model=self.seg, embedding_model=self.emb,
+                longform=True,
+            )
+        self.assertEqual(output["engine"], "gigaam")
+        self.assertEqual(len(output["segments"]), 2)
+        self.assertEqual(output["segments"][0]["words"][0]["speaker"], 0)
+        self.assertEqual(output["segments"][1]["words"][0]["speaker"], 1)
+
+    def test_gigaam_auto_longform_over_30s(self):
+        long_wav = self.root / "long.wav"
+        with wave.open(str(long_wav), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            out.writeframes(b"\0\0" * (16000 * 31))
+        called = []
+
+        class FakeModel:
+            def eval(self):
+                pass
+
+            def transcribe_longform(self, wav_file, *, word_timestamps):
+                called.append(word_timestamps)
+                return {"e2e": NS(segments=[NS(start=0.0, end=1.0, text="Текст.", words=[NS(text="Текст.", start=0.2, end=0.7)])])}
+
+        fake_torch = NS(set_num_threads=lambda n: None)
+        fake_transformers = NS(AutoModel=NS(from_pretrained=lambda *a, **kw: FakeModel()))
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            output = speech.run(long_wav, model_dir=self.gigaam)
+        self.assertEqual(called, [True])
+        self.assertEqual(output["diarization_status"], "not_requested")
+        self.assertEqual(output["segments"][0]["words"][0]["status"], "not_requested")
+
+    def test_gigaam_missing_weights_fails_before_importing_torch(self):
+        (self.gigaam / "vad.safetensors").unlink()
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "vad.safetensors"):
+                speech.run(self.wav, model_dir=self.gigaam)
+
+    def test_gigaam_rejects_whisper_model_flag(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            speech.main([str(self.wav), "--engine", "gigaam", "--whisper-model", str(self.gigaam), "--transcribe-only"])
+        self.assertEqual(ctx.exception.code, 2)
