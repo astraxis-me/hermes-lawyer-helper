@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Цифровой помощник Hermes 0.1.0 — установщик для Linux x86-64 (Ubuntu/Debian).
+#
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/main/install.sh | bash
+# или
+#   git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
+#
+# Что делает: ставит системные пакеты (apt, нужен sudo), Python 3.11 (через uv, если своего нет),
+# скачивает модели речи (~533 МБ) и проверяет их SHA-256, ставит профиль Hermes «hermes-assistant»
+# рядом с вашим основным (основной профиль не трогает) и запускает самопроверку.
+# Можно запускать повторно: готовое пропускается. Ключи и пароли не нужны.
+set -euo pipefail
+
+REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
+REPO_REF="${HERMES_ASSISTANT_REF:-main}"
+PROFILE_NAME="hermes-assistant"
+MODELS_DIR="${HERMES_ASSISTANT_MODELS:-${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models}"
+HF_BASE="${HF_ENDPOINT:-https://huggingface.co}"
+WHISPER_REV="536b0662742c02347bc0e980a01041f333bce120"
+SEG_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+SEG_SHA="24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
+EMB_NAME="3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+EMB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$EMB_NAME"
+SKIP_APT=0; SKIP_MODELS=0; SKIP_HERMES=0; SKIP_TEST=0
+
+say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '\033[33m[!] %s\033[0m\n' "$*" >&2; }
+die()  { printf '\033[31m[ошибка] %s\033[0m\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat << 'USAGE'
+Использование: install.sh [параметры]
+  --models-dir ПУТЬ   куда класть модели речи (по умолчанию ~/.local/share/hermes-assistant/models)
+  --skip-apt          не ставить системные пакеты (всё уже есть)
+  --skip-models       не скачивать модели (расшифровка речи не заработает, OCR — да)
+  --no-hermes         не ставить профиль Hermes (только окружение и проверка; для тестов)
+  --skip-test         не запускать самопроверку
+  -h, --help          эта справка
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --models-dir) [ "$#" -ge 2 ] || die "--models-dir требует путь"; MODELS_DIR="$2"; shift 2 ;;
+        --skip-apt) SKIP_APT=1; shift ;;
+        --skip-models) SKIP_MODELS=1; shift ;;
+        --no-hermes) SKIP_HERMES=1; shift ;;
+        --skip-test) SKIP_TEST=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "неизвестный параметр: $1" ;;
+    esac
+done
+
+export PATH="$HOME/.local/bin:$PATH"
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+
+# ---------------------------------------------------------------- 1. система
+say "1/7 Проверяю систему"
+[ "$(uname -s)" = "Linux" ] || die "Сборка работает только на Linux (у вас: $(uname -s)). Нужен сервер с Ubuntu или Debian."
+[ "$(uname -m)" = "x86_64" ] || die "Нужна архитектура x86-64 (у вас: $(uname -m))."
+if command -v ldd >/dev/null 2>&1; then
+    glibc="$(ldd --version 2>&1 | head -n1 | grep -Eo '[0-9]+\.[0-9]+$' || true)"
+    if [ -n "$glibc" ]; then
+        gmaj="${glibc%%.*}"; gmin="${glibc##*.}"
+        if [ "$gmaj" -lt 2 ] || { [ "$gmaj" -eq 2 ] && [ "$gmin" -lt 28 ]; }; then
+            die "Слишком старая glibc $glibc (нужна 2.28+). Обновите систему."
+        fi
+        info "Linux x86-64, glibc $glibc — подходит."
+    fi
+fi
+if [ "$SKIP_HERMES" -eq 0 ]; then
+    command -v hermes >/dev/null 2>&1 \
+        || die "Команда hermes не найдена в PATH. Сначала установите Hermes Agent (hermes-agent.nousresearch.com) и откройте новый терминал."
+    info "Hermes найден: $(command -v hermes)"
+fi
+
+# ---------------------------------------------------------------- 2. исходники
+say "2/7 Нахожу файлы помощника"
+SRC=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    if [ -f "$here/distribution.yaml" ]; then SRC="$here"; fi
+fi
+if [ -z "$SRC" ]; then
+    command -v git >/dev/null 2>&1 || NEED_GIT=1
+    if [ "${NEED_GIT:-0}" -eq 1 ]; then
+        [ "$SKIP_APT" -eq 0 ] || die "Нужен git (apt install git)."
+        command -v apt-get >/dev/null 2>&1 || die "Нужен git."
+        info "Ставлю git"
+        $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    fi
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/hermes-assistant/src"
+    if [ -d "$cache/.git" ]; then
+        info "Обновляю $cache"
+        git -C "$cache" fetch --quiet --depth 1 origin "$REPO_REF"
+        git -C "$cache" checkout --quiet --detach FETCH_HEAD
+    else
+        mkdir -p "$(dirname "$cache")"
+        info "Клонирую $REPO_URL"
+        git clone --quiet --depth 1 --branch "$REPO_REF" "$REPO_URL" "$cache"
+    fi
+    SRC="$cache"
+fi
+if [ ! -f "$SRC/distribution.yaml" ] || [ ! -f "$SRC/models.sha256" ]; then die "В $SRC нет файлов помощника."; fi
+info "Файлы: $SRC"
+
+# ---------------------------------------------------------------- 3. apt
+say "3/7 Системные пакеты (Tesseract rus+eng, Poppler, FFmpeg)"
+PKGS="tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg fonts-dejavu-core bzip2 curl ca-certificates"
+if [ "$SKIP_APT" -eq 1 ]; then
+    info "Пропускаю (--skip-apt)"
+else
+    command -v apt-get >/dev/null 2>&1 \
+        || die "Не нашёл apt-get. Поставьте вручную: tesseract (языки rus, eng), poppler-utils, ffmpeg, bzip2, curl — и запустите с --skip-apt."
+    missing=""
+    for p in $PKGS; do
+        dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
+    done
+    if [ -z "$missing" ]; then
+        info "Всё уже установлено."
+    else
+        info "Нужно доустановить:$missing"
+        if [ -n "$SUDO" ] && ! command -v sudo >/dev/null 2>&1; then
+            die "Нужен sudo или root. Выполните под root: apt-get install -y$missing"
+        fi
+        # shellcheck disable=SC2086
+        $SUDO apt-get update -qq
+        # shellcheck disable=SC2086
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing
+    fi
+fi
+for c in tesseract pdfinfo pdftotext pdftoppm pdfunite ffmpeg curl; do
+    command -v "$c" >/dev/null 2>&1 || die "Не найдена команда $c."
+done
+tesseract --list-langs 2>/dev/null | grep -qx rus || die "У Tesseract нет языка rus (пакет tesseract-ocr-rus)."
+tesseract --list-langs 2>/dev/null | grep -qx eng || die "У Tesseract нет языка eng (пакет tesseract-ocr-eng)."
+tv="$(tesseract --version 2>&1 | head -n1 | grep -Eo '[0-9]+\.[0-9.]+' | head -n1 || true)"
+case "$tv" in
+    5.*|"") info "Tesseract ${tv:-?}: ок." ;;
+    *) warn "Tesseract $tv старее 5-й версии: сборка рассчитана на 5.x, качество русского текста может быть хуже." ;;
+esac
+
+# ---------------------------------------------------------------- 4. python 3.11
+say "4/7 Python 3.11"
+is_py311() {
+    "$1" -c 'import sys, platform, venv, ensurepip; raise SystemExit(0 if (sys.version_info[:2] == (3, 11) and platform.python_implementation() == "CPython") else 1)' >/dev/null 2>&1
+}
+PY=""
+if command -v python3.11 >/dev/null 2>&1 && is_py311 "$(command -v python3.11)"; then
+    PY="$(command -v python3.11)"
+    info "Системный python3.11: $PY"
+fi
+if [ -z "$PY" ]; then
+    if ! command -v uv >/dev/null 2>&1; then
+        info "Ставлю uv (менеджер Python, официальный установщик https://astral.sh/uv)"
+        curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >/dev/null
+        export PATH="$HOME/.local/bin:$PATH"
+    fi
+    command -v uv >/dev/null 2>&1 || die "Не удалось поставить uv. Поставьте Python 3.11 вручную и запустите снова."
+    info "Ставлю CPython 3.11 через uv (без PPA, в ваш домашний каталог)"
+    uv python install 3.11 >/dev/null
+    PY="$(uv python find 3.11)"
+    is_py311 "$PY" || die "uv дал неподходящий Python: $PY"
+    info "Python 3.11: $PY"
+fi
+
+# ---------------------------------------------------------------- 5. модели
+say "5/7 Модели речи (~533 МБ, один раз)"
+download() { # url dest
+    local url="$1" dest="$2"
+    mkdir -p "$(dirname "$dest")"
+    local bar="-sS"
+    if [ -t 2 ]; then bar="--progress-bar"; fi
+    curl -fL --retry 4 --retry-delay 3 -C - "$bar" -o "$dest.part" "$url"
+    mv -f "$dest.part" "$dest"
+}
+models_ok() { (cd "$MODELS_DIR" 2>/dev/null && sha256sum -c --quiet "$SRC/models.sha256" >/dev/null 2>&1); }
+if [ "$SKIP_MODELS" -eq 1 ]; then
+    info "Пропускаю (--skip-models). Расшифровка речи не заработает, пока модели не скачаны."
+elif models_ok; then
+    info "Модели уже на месте и проверены: $MODELS_DIR"
+else
+    avail_kb="$(df -Pk "$(dirname "$MODELS_DIR")" 2>/dev/null | awk 'NR==2{print $4}' || true)"
+    if [ -z "$avail_kb" ]; then mkdir -p "$MODELS_DIR"; avail_kb="$(df -Pk "$MODELS_DIR" | awk 'NR==2{print $4}')"; fi
+    [ "${avail_kb:-0}" -ge 2000000 ] || die "Мало места на диске (нужно ~2 ГБ, свободно $((avail_kb/1024)) МБ)."
+    mkdir -p "$MODELS_DIR/whisper-small"
+    info "Whisper small (Systran/faster-whisper-small, ревизия ${WHISPER_REV:0:7}), основной файл ~484 МБ"
+    for f in config.json tokenizer.json vocabulary.txt model.bin; do
+        if [ ! -s "$MODELS_DIR/whisper-small/$f" ] || \
+           ! (cd "$MODELS_DIR" && grep " whisper-small/$f\$" "$SRC/models.sha256" | sha256sum -c --quiet >/dev/null 2>&1); then
+            download "$HF_BASE/Systran/faster-whisper-small/resolve/$WHISPER_REV/$f" "$MODELS_DIR/whisper-small/$f"
+        fi
+    done
+    if [ ! -s "$MODELS_DIR/sherpa-onnx-pyannote-segmentation-3-0/model.onnx" ]; then
+        info "Модель разметки голосов (segmentation), ~7 МБ"
+        tmp="$MODELS_DIR/.segmentation.tar.bz2"
+        download "$SEG_URL" "$tmp"
+        echo "$SEG_SHA  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; die "Контрольная сумма архива segmentation не совпала."; }
+        tar -xjf "$tmp" -C "$MODELS_DIR"
+        rm -f "$tmp"
+    fi
+    if [ ! -s "$MODELS_DIR/$EMB_NAME" ]; then
+        info "Модель голосовых отпечатков (embedding), ~40 МБ"
+        download "$EMB_URL" "$MODELS_DIR/$EMB_NAME"
+    fi
+    if models_ok; then
+        info "Контрольные суммы всех моделей совпали."
+    else
+        (cd "$MODELS_DIR" && { sha256sum -c "$SRC/models.sha256" || true; }) >&2
+        die "Контрольные суммы моделей не совпали (файлы повреждены или заменены). Удалите $MODELS_DIR и запустите снова."
+    fi
+fi
+
+# ---------------------------------------------------------------- 6. профиль
+say "6/7 Профиль Hermes «$PROFILE_NAME» (основной профиль не меняется)"
+if [ "$SKIP_HERMES" -eq 1 ]; then
+    info "Пропускаю установку профиля (--no-hermes)."
+    KIT=""
+else
+    ROOT_HOME="${HERMES_HOME:-$HOME/.hermes}"
+    case "$ROOT_HOME" in */profiles/*) ROOT_HOME="${ROOT_HOME%%/profiles/*}" ;; esac
+    args=(--yes --activate-soul --models-dir "$MODELS_DIR")
+    if [ -e "$ROOT_HOME/profiles/$PROFILE_NAME" ]; then
+        info "Профиль уже есть — достраиваю окружение, SOUL и файлы не трогаю."
+        args+=(--reuse-existing)
+    fi
+    "$PY" "$SRC/bootstrap.py" "${args[@]}"
+    KIT="$ROOT_HOME/profiles/$PROFILE_NAME/skills/hermes-assistant/assistant"
+    [ -f "$KIT" ] || die "Не нашёл установленный лаунчер: $KIT"
+fi
+
+# ---------------------------------------------------------------- 7. проверка
+say "7/7 Самопроверка"
+if [ "$SKIP_TEST" -eq 1 ]; then
+    info "Пропускаю (--skip-test)."
+elif [ -z "$KIT" ]; then
+    info "Без профиля Hermes проверка не запускается."
+else
+    export OCR_TEST_FONT="${OCR_TEST_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf}"
+    sh "$KIT" test
+    info "OCR и юнит-тесты речи прошли."
+    ff_filters="$(ffmpeg -hide_banner -filters 2>/dev/null || true)"
+    if [ "$SKIP_MODELS" -eq 0 ] && printf '%s' "$ff_filters" | grep -q flite; then
+        info "Проверяю расшифровку на синтетической записи двух голосов (1–3 минуты на CPU)…"
+        "$PY" "$SRC/test_native.py" "$KIT" "$MODELS_DIR"
+    else
+        warn "Проверку речи на модели пропускаю (нет моделей или в FFmpeg нет фильтра flite). Проверьте вручную на своей записи."
+    fi
+fi
+
+cat << DONE
+
+Готово. Цифровой помощник Hermes установлен как профиль «$PROFILE_NAME».
+
+Как пользоваться:
+  1. Один раз настройте модель для чата в новом профиле:  hermes -p $PROFILE_NAME setup
+  2. Запустите чат:                                       hermes -p $PROFILE_NAME chat
+  3. Напишите, например: «Расшифруй запись /путь/к/файлу.mp3» или «Распознай текст со скана /путь/к/файлу.pdf».
+Подробности — в README.md. Модели лежат здесь: $MODELS_DIR
+
+⚠️ Расшифровка и OCR идут на вашем сервере. Но если вы затем отдадите текст облачной модели
+в чате Hermes, он уйдёт на внешний сервис. Документы и записи доверителей в облако не отправляйте.
+Имена, даты и суммы всегда сверяйте с оригиналом.
+DONE

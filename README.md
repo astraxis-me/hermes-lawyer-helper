@@ -1,0 +1,146 @@
+# Цифровой помощник Hermes
+
+> **Это не новая разработка.** Репозиторий — удобная «упаковка» уже существующих открытых инструментов
+> ([faster-whisper](https://github.com/SYSTRAN/faster-whisper), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx),
+> [Tesseract](https://github.com/tesseract-ocr/tesseract), [Poppler](https://poppler.freedesktop.org/),
+> [FFmpeg](https://ffmpeg.org/)). Здесь собраны скилл для [Hermes Agent](https://github.com/NousResearch/hermes-agent),
+> тонкие обёртки и установщик, чтобы подключить расшифровку голоса и документов к Hermes одной командой.
+> Все заслуги за распознавание — авторам этих проектов. Лицензии и источники — в [NOTICE.md](NOTICE.md).
+
+**Статус: тестовая сборка 0.1.0, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
+macOS и Windows не поддерживаются.
+
+## Что умеет
+
+- 🗣 расшифровывать речь из аудио и видео с таймкодами (faster-whisper, модель whisper-small, на процессоре);
+- 👥 размечать запись по голосам: «Speaker 1», «Speaker 2» — без имён (sherpa-onnx);
+- 📄 распознавать текст со сканов и фото документов в Markdown (Tesseract, русский + английский);
+- 🔎 делать PDF с поисковым текстовым слоем (Tesseract + Poppler);
+- 🎬 доставать звук из видео (FFmpeg).
+
+Расшифровка и OCR идут **на вашем сервере**, ключи облачных сервисов для них не нужны.
+
+## Установка (для тех, у кого Hermes Agent уже стоит на Linux-сервере)
+
+Одной командой:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/main/install.sh | bash
+```
+
+Или через git (так можно сначала прочитать скрипт):
+
+```bash
+git clone https://github.com/astraxis-me/hermes-lawyer-helper.git
+cd hermes-lawyer-helper
+./install.sh
+```
+
+Нужны: Hermes Agent 0.23.4+ (команда `hermes` в PATH), sudo или root для `apt`, ~2 ГБ свободного места, интернет.
+
+Что делает `install.sh` (можно запускать повторно — готовое пропускается):
+
+1. проверяет систему (Linux, x86-64, glibc 2.28+);
+2. ставит через `apt` недостающие пакеты: `tesseract-ocr` (+ `rus`, `eng`), `poppler-utils`, `ffmpeg`, `fonts-dejavu-core`, `bzip2`, `curl`;
+3. ищет Python 3.11; если нет — ставит его через [uv](https://github.com/astral-sh/uv) (`uv python install 3.11`) в домашний каталог, без PPA и без замены системного Python;
+4. скачивает модели речи (~533 МБ) и сверяет SHA-256 с `models.sha256`:
+   - Whisper small — [Systran/faster-whisper-small](https://huggingface.co/Systran/faster-whisper-small), ~484 МБ;
+   - разметка голосов — pyannote segmentation 3.0 в формате ONNX из релизов sherpa-onnx, ~7 МБ;
+   - голосовые отпечатки — 3D-Speaker ERes2Net в формате ONNX из релизов sherpa-onnx, ~40 МБ;
+5. ставит отдельный профиль Hermes **`hermes-assistant`** командой `hermes profile install` (рядом с вашим основным профилем, основной не меняется) и создаёт для него окружение Python с зависимостями, закреплёнными по хэшам;
+6. запускает самопроверку: тесты OCR и речи и расшифровку синтетической записи двух голосов.
+
+Параметры: `--models-dir ПУТЬ`, `--skip-apt`, `--skip-models`, `--no-hermes`, `--skip-test`, `-h`.
+Если Hugging Face недоступен с вашего сервера, укажите зеркало: `HF_ENDPOINT=https://зеркало bash install.sh`.
+
+### Ручная установка (если не хотите запускать скрипт)
+
+```bash
+sudo apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg fonts-dejavu-core bzip2
+git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
+python3.11 bootstrap.py --yes --activate-soul        # нужен именно CPython 3.11
+```
+
+Модели скачайте по ссылкам из [skills/hermes-assistant/speech/README.md](skills/hermes-assistant/speech/README.md)
+и проверьте: `cd КАТАЛОГ_МОДЕЛЕЙ && sha256sum -c /путь/к/hermes-assistant/models.sha256`.
+`hermes profile install <git-url>` без `bootstrap.py` положит в профиль только файлы скилла, окружения Python не будет.
+
+## Как пользоваться
+
+Профиль `hermes-assistant` — отдельный агент. Один раз настройте в нём модель для чата и запустите:
+
+```bash
+hermes -p hermes-assistant setup
+hermes -p hermes-assistant chat
+```
+
+Попросите, например: «Расшифруй запись /home/user/meeting.mp3», «Распознай текст со скана /home/user/scan.pdf и сделай PDF с поиском».
+Агент вызовет лаунчер сам. Вручную:
+
+```bash
+kit="$HOME/.hermes/profiles/hermes-assistant/skills/hermes-assistant/assistant"
+sh "$kit" ocr "$PWD/scan.pdf" --out-dir "$PWD/ocr-result" --lang rus+eng --pdf   # каталог результата — новый
+ffmpeg -nostdin -v error -i input.mp3 -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le input.wav
+models="$(sh "$kit" models-dir)"
+( set -C; sh "$kit" speech "$PWD/input.wav" --whisper-model "$models/whisper-small" \
+  --segmentation-model "$models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx" \
+  --embedding-model "$models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" > "$PWD/transcript.json" )
+```
+
+Без разметки голосов: добавьте `--transcribe-only` и уберите флаги `--segmentation-model` и `--embedding-model`.
+WAV должен быть моно, 16 кГц, PCM 16 бит. Результат речи — JSON со словами и таймкодами; OCR — `document.md` (и `document.pdf` с `--pdf`).
+Коды завершения OCR: `0` успех, `3` частичный или пустой результат, `1` ошибка.
+
+**Если хотите, чтобы скилл работал в вашем основном профиле** (например, в Telegram-боте на нём), Hermes умеет подключать
+внешние каталоги навыков. Добавьте в `~/.hermes/config.yaml` (по [документации Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills)):
+
+```yaml
+skills:
+  external_dirs:
+    - ~/.hermes/profiles/hermes-assistant/skills
+```
+
+Эта схема в сборке на живом Hermes пока не проверялась.
+
+## Конфиденциальность
+
+Скрипты расшифровки и OCR работают локально и сами ничего не отправляют. Но **Hermes — это агент с языковой моделью**:
+если он потом читает расшифровку или текст документа и ваша модель облачная, содержимое уйдёт этому провайдеру.
+Не отдавайте облачным моделям конфиденциальные документы и записи доверителей. Профиль и SOUL помощника просят агента
+не пересылать данные без явного разрешения, но это инструкция для модели, а не техническая защита.
+
+Распознавание ошибается. **Имена, даты, суммы, номера и отрицания всегда сверяйте с оригиналом.** Метки голосов — анонимные кластеры, не люди.
+
+## Ограничения
+
+- Linux x86-64, CPython 3.11, Hermes Agent 0.23.4+; Tesseract 5 желателен (на Ubuntu 22.04 в apt версия 4.x — будет предупреждение).
+- Whisper small даёт посредственное качество на шумных записях и редких терминах.
+- Полная запись целиком читается в память; для очень длинных файлов делите их.
+- Нет автообновления моделей и нет опубликованного канала обновлений, кроме самого репозитория (`hermes profile update hermes-assistant`).
+
+## Обновление и удаление
+
+```bash
+hermes profile update hermes-assistant        # подтянуть новую версию скилла (если репозиторий установлен из git-url)
+hermes profile delete hermes-assistant        # удалить профиль вместе с окружением
+rm -rf ~/.local/share/hermes-assistant        # удалить модели
+```
+
+## Офлайн-установка зависимостей
+
+```bash
+python3.11 -m pip download --index-url https://pypi.org/simple --only-binary=:all: \
+  --require-hashes -r skills/hermes-assistant/requirements.lock -d ./wheelhouse
+python3.11 bootstrap.py --yes --activate-soul --wheelhouse /абсолютный/путь/wheelhouse
+```
+
+## Тесты
+
+`TEST-REPORT.md` — что проверено на самом деле. Повторить: `sh "$kit" test`; полный приёмочный тест с моделями — `python3.11 test_install.py --models КАТАЛОГ_МОДЕЛЕЙ`
+(нужен настоящий `hermes`).
+
+## Лицензия
+
+Собственные файлы репозитория (скрипты установки, обёртки, документация) — см. [LICENSE](LICENSE).
+Сторонние инструменты и модели распространяются на своих условиях: [NOTICE.md](NOTICE.md).
+Веса моделей в репозиторий не входят и не распространяются.

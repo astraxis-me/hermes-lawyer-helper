@@ -1,0 +1,8 @@
+name: hermes-assistant
+version: "0.1.0"
+description: "Цифровой помощник Hermes: локальная расшифровка речи, разметка голосов и распознавание документов (OCR). Модели ставятся отдельно через install.sh."
+hermes_requires: ">=0.23.4"
+env_requires: []
+distribution_owned:
+  - distribution.yaml
+  - skills/hermes-assistant

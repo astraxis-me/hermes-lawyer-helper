@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+skill=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+profile=$(CDPATH='' cd -- "$skill/../.." && pwd -P)
+py="$profile/.assistant-venv/bin/python"
+if [ ! -x "$py" ]; then
+    printf '%s\n' 'Окружение помощника не найдено: запустите install.sh (или bootstrap.py) из репозитория hermes-assistant.' >&2
+    exit 1
+fi
+case "${1:-}" in
+    speech)
+        shift
+        export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+        exec "$py" -E -s -B "$skill/speech/speech.py" "$@"
+        ;;
+    ocr)
+        shift
+        exec "$py" -E -s -B "$skill/documents/document_ocr.py" "$@"
+        ;;
+    models-dir)
+        [ "$#" -eq 1 ] || exit 2
+        # Каталог с моделями речи: переменная, затем файл рядом с профилем, затем путь по умолчанию.
+        if [ -n "${HERMES_ASSISTANT_MODELS:-}" ]; then
+            printf '%s\n' "$HERMES_ASSISTANT_MODELS"
+        elif [ -f "$profile/.models-path" ]; then
+            cat "$profile/.models-path"
+        else
+            printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models"
+        fi
+        ;;
+    test)
+        [ "$#" -eq 1 ] || exit 2
+        # Unit test fixtures use system temp; never consult an inherited native model directory.
+        unset SPEECH_NATIVE_FIXTURES
+        (cd "$skill/speech" && "$py" -E -s -B -m unittest -v)
+        OCR_TEST_LAUNCHER="$skill/assistant" exec "$py" -E -s -B "$skill/documents/test_synthetic.py"
+        ;;
+    *) printf '%s\n' 'Usage: assistant {speech|ocr|models-dir|test} [arguments]' >&2; exit 2 ;;
+esac

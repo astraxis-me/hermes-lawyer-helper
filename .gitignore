@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.assistant-venv/
+.document-ocr-*/
+wheelhouse/
+models/
+*.part
+*.tar.gz
+.env
+auth.json

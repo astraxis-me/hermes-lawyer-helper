@@ -1,0 +1,4 @@
+# CPU distribution inputs. Resolve and hash-lock transitive wheels per target.
+faster-whisper==1.2.1
+sherpa-onnx==1.12.40
+numpy>=1.26,<3
