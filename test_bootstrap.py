@@ -48,7 +48,7 @@ def _seed_v1_profile(home: Path, models_dir: Path, *, lock_text: str = 'pkg==1.0
     (skill / 'v1.txt').write_text('v1\n', encoding='utf-8')
 
     py = py_dir / 'python'
-    py.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
     os.chmod(py, 0o755)
     lock_hash = hashlib.sha256(lock_text.encode('utf-8')).hexdigest()
     (runtime / '.ready').write_text(lock_hash + '\n', encoding='utf-8')
@@ -81,7 +81,7 @@ def fake_run(cmd, *args, **kwargs):
         bin_dir = venv_dir / 'bin'
         bin_dir.mkdir(parents=True, exist_ok=True)
         py = bin_dir / 'python'
-        py.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
         os.chmod(py, 0o755)
         (venv_dir / 'v2-venv.txt').write_text('v2-venv\n', encoding='utf-8')
         hold = os.environ.get('TEST_HOLD_AT')
@@ -93,6 +93,8 @@ def fake_run(cmd, *args, **kwargs):
                 time.sleep(0.05)
         return subprocess.CompletedProcess(cmd, 0)
     if len(cmd_list) >= 4 and cmd_list[1:4] == ['-I', '-m', 'pip']:
+        if os.environ.get('TEST_FAIL_PIP') == '1' and 'install' in cmd_list:
+            raise subprocess.CalledProcessError(1, cmd_list)
         return subprocess.CompletedProcess(cmd, 0)
     if len(cmd_list) >= 3 and cmd_list[1:3] == ['profile', 'install']:
         src = pathlib.Path(cmd_list[3])
@@ -100,6 +102,9 @@ def fake_run(cmd, *args, **kwargs):
         home = pathlib.Path(kwargs.get('env', {}).get('HERMES_HOME') or os.environ['HERMES_HOME'])
         prof = home / 'profiles' / name
         (prof / 'skills').mkdir(parents=True, exist_ok=True)
+        if os.environ.get('TEST_FAIL_HERMES_PARTIAL') == '1':
+            (prof / 'partial.txt').write_text('partial\n', encoding='utf-8')
+            raise subprocess.CalledProcessError(1, cmd_list)
         shutil_dst = prof / 'skills' / 'hermes-assistant'
         import shutil
         shutil.copytree(src / 'skills' / 'hermes-assistant', shutil_dst)
@@ -148,6 +153,37 @@ if os.environ.get('TEST_FAIL_MODELS_OPEN') == '1':
             raise OSError('simulated models-path write failure')
         return orig_open(self, mode, *args, **kwargs)
     pathlib.Path.open = failing_open
+
+if os.environ.get('TEST_FAIL_SOUL_WRITE') == '1':
+    import errno as _errno
+    orig_open_soul = pathlib.Path.open
+    class _PartialWriter:
+        def __init__(self, fh):
+            self._fh = fh
+        def write(self, data):
+            self._fh.write(data[:7])
+            self._fh.flush()
+            raise OSError(_errno.ENOSPC, 'No space left on device')
+        def flush(self):
+            self._fh.flush()
+        def fileno(self):
+            return self._fh.fileno()
+        def __enter__(self):
+            self._fh.__enter__()
+            return self
+        def __exit__(self, *a):
+            return self._fh.__exit__(*a)
+    def failing_soul_open(self, mode='r', *args, **kwargs):
+        fh = orig_open_soul(self, mode, *args, **kwargs)
+        if '.SOUL.md.tmp.' in self.name and 'x' in mode:
+            return _PartialWriter(fh)
+        return fh
+    pathlib.Path.open = failing_soul_open
+
+if os.environ.get('TEST_FAIL_SYNC') == '1':
+    def failing_sync(*a, **kw):
+        raise ValueError('simulated early sync failure')
+    bootstrap.sync_distribution = failing_sync
 
 bootstrap.ROOT = pathlib.Path(os.environ['BOOT_ROOT']).resolve()
 sys.argv = ['bootstrap.py', *sys.argv[1:]]
@@ -717,8 +753,13 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
                 os.utime(skill_tmp_dir, ns=(new_ns, new_ns))
 
                 if mode == 'with_txn':
+                    stale_prev = profile / '.distribution.yaml.prev.999'
+                    stale_prev.write_text('stale-unrelated\n', encoding='utf-8')
+                    os.utime(stale_prev, ns=(new_ns, new_ns))
                     (profile / '.upgrade-txn.json').write_text(
                         json.dumps({
+                            'version': 1,
+                            'pid': 100,
                             'state': 'in_progress',
                             'had_skill': True,
                             'had_dist': True,
@@ -735,6 +776,8 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
                 elif mode == 'malformed_txn':
                     (profile / '.upgrade-txn.json').write_text(
                         json.dumps({
+                            'version': 1,
+                            'pid': 200,
                             'state': 'in_progress',
                             'had_skill': True,
                             'had_dist': True,
@@ -749,6 +792,13 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
                         encoding='utf-8',
                     )
 
+                if mode == 'malformed_txn':
+                    with self.assertRaises(ValueError):
+                        bootstrap._recover_orphaned_backups(profile)
+                    self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), 'broken\n')
+                    self.assertEqual((profile / '.models-path').read_text(encoding='utf-8'), '/broken/models\n')
+                    continue
+
                 bootstrap._recover_orphaned_backups(profile)
 
                 self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_manifest, mode)
@@ -760,6 +810,212 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
                 self.assertEqual(list(profile.glob('*.backup-tmp.*')), [], mode)
                 self.assertEqual(list((profile / 'skills').glob('.*.prev.*')), [], mode)
                 self.assertFalse((profile / '.upgrade-txn.json').exists(), mode)
+
+    def test_early_failure_preserves_invalid_or_unready_runtime(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            models1 = work / 'm1'
+            models1.mkdir()
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            # 1. Existing .assistant-venv is a regular file + pip fails
+            h1 = work / 'h1'
+            p1 = _seed_v1_profile(h1, models1)
+            shutil.rmtree(p1 / '.assistant-venv')
+            (p1 / '.assistant-venv').write_text('original runtime file\n', encoding='utf-8')
+            r1 = _run_bootstrap(dist, h1, ['--yes', '--reuse-existing'], extra_env={'TEST_FAIL_PIP': '1'})
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertTrue((p1 / '.assistant-venv').is_file())
+            self.assertEqual((p1 / '.assistant-venv').read_text(encoding='utf-8'), 'original runtime file\n')
+
+            # 2. Existing .assistant-venv is a dir without bin/python + pip fails
+            h2 = work / 'h2'
+            p2 = _seed_v1_profile(h2, models1)
+            (p2 / '.assistant-venv' / 'bin' / 'python').unlink()
+            r2 = _run_bootstrap(dist, h2, ['--yes', '--reuse-existing'], extra_env={'TEST_FAIL_PIP': '1'})
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertTrue((p2 / '.assistant-venv' / 'v1-venv.txt').exists())
+
+            # 3. Existing .assistant-venv has no .ready + early sync_distribution failure
+            h3 = work / 'h3'
+            p3 = _seed_v1_profile(h3, models1)
+            (p3 / '.assistant-venv' / '.ready').unlink()
+            r3 = _run_bootstrap(dist, h3, ['--yes', '--reuse-existing'], extra_env={'TEST_FAIL_SYNC': '1'})
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertTrue((p3 / '.assistant-venv' / 'v1-venv.txt').exists())
+
+    def test_malformed_and_arbitrary_txn_journal_fails_safe(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            models1 = work / 'm1'
+            models1.mkdir()
+
+            # 1. Arbitrary basename (config.yaml) in venv_backup must be rejected, config.yaml untouched
+            h1 = work / 'h1'
+            p1 = _seed_v1_profile(h1, models1)
+            (p1 / 'config.yaml').write_text('keep: true\n', encoding='utf-8')
+            (p1 / '.upgrade-txn.json').write_text(
+                json.dumps({
+                    'version': 1, 'pid': 123, 'state': 'in_progress',
+                    'had_skill': True, 'had_dist': True, 'had_venv': True,
+                    'had_models_path': True, 'had_soul': False,
+                    'skill_backup': '.hermes-assistant.prev.123',
+                    'dist_backup': '.distribution.yaml.prev.123',
+                    'venv_backup': 'config.yaml',
+                    'models_backup': '.models-path.prev.123',
+                }), encoding='utf-8',
+            )
+            with self.assertRaises(ValueError):
+                bootstrap._recover_orphaned_backups(p1)
+            self.assertEqual((p1 / 'config.yaml').read_text(encoding='utf-8'), 'keep: true\n')
+
+            # 2. Empty/partial in_progress txn with stale .prev.999 must not overwrite manifest
+            h2 = work / 'h2'
+            p2 = _seed_v1_profile(h2, models1)
+            orig_dist = (p2 / 'distribution.yaml').read_text(encoding='utf-8')
+            (p2 / '.distribution.yaml.prev.999').write_text('stale\n', encoding='utf-8')
+            (p2 / '.upgrade-txn.json').write_text('{"state": "in_progress"}\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                bootstrap._recover_orphaned_backups(p2)
+            self.assertEqual((p2 / 'distribution.yaml').read_text(encoding='utf-8'), orig_dist)
+
+            # 3. Directory at .upgrade-txn.json or SOUL.md must be rejected before lock/mutation
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
+            for bad_dir in ('.upgrade-txn.json', 'SOUL.md'):
+                hx = work / f'h_{bad_dir}'
+                px = _seed_v1_profile(hx, models1)
+                (px / bad_dir).mkdir()
+                rx = _run_bootstrap(dist, hx, ['--yes', '--reuse-existing', '--activate-soul'])
+                self.assertNotEqual(rx.returncode, 0)
+                self.assertIn('обычным файлом', rx.stderr)
+
+    def test_reentrant_sigkill_mid_recovery_preserves_unready_runtime(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models1 = work / 'm1'
+            models1.mkdir()
+            profile = _seed_v1_profile(home, models1)
+            # Old runtime lacks .ready and was backed up before crash
+            (profile / '.assistant-venv' / '.ready').unlink()
+            (profile / '.assistant-venv').rename(profile / '.assistant-venv.prev.123')
+            (profile / '.assistant-venv').mkdir()
+            (profile / '.upgrade-txn.json').write_text(
+                json.dumps({
+                    'version': 1, 'pid': 123, 'state': 'in_progress',
+                    'had_skill': True, 'had_dist': True, 'had_venv': True,
+                    'had_models_path': True, 'had_soul': False,
+                    'skill_backup': '.hermes-assistant.prev.123',
+                    'dist_backup': '.distribution.yaml.prev.123',
+                    'venv_backup': '.assistant-venv.prev.123',
+                    'models_backup': '.models-path.prev.123',
+                }) + '\n', encoding='utf-8',
+            )
+            # First recovery restores runtime, but simulates SIGKILL before txn removal
+            restored = bootstrap._rollback_from_txn(profile, bootstrap._parse_valid_txn(profile / '.upgrade-txn.json'))
+            self.assertTrue(restored)
+            self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists())
+            # Second recovery sees the same txn + unready runtime; must NOT delete restored runtime!
+            bootstrap._recover_orphaned_backups(profile)
+            self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+
+    def test_lockfile_hardlink_rejected_without_truncating_target(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models1 = work / 'm1'
+            models1.mkdir()
+            _seed_v1_profile(home, models1)
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
+            outside = work / 'outside.txt'
+            outside.write_text('outside sentinel\n', encoding='utf-8')
+            lock_path = home / 'profiles' / '.hermes-assistant.bootstrap.lock'
+            os.link(outside, lock_path)
+
+            res = _run_bootstrap(dist, home, ['--yes', '--reuse-existing'])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('жёсткие ссылки', res.stderr)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'outside sentinel\n')
+
+    def test_fresh_install_failure_cleans_up_partial_profile_and_atomic_soul(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
+
+            for idx, env_flag in enumerate(('TEST_FAIL_HERMES_PARTIAL', 'TEST_FAIL_PIP', 'TEST_FAIL_SOUL_WRITE')):
+                home = work / f'home_{idx}'
+                res = _run_bootstrap(
+                    dist, home, ['--yes', '--activate-soul'],
+                    extra_env={env_flag: '1'},
+                )
+                self.assertNotEqual(res.returncode, 0, env_flag)
+                self.assertFalse((home / 'profiles' / 'hermes-assistant').exists(), env_flag)
+
+            # Retry cleanly after failure succeeds without manual cleanup
+            home_ok = work / 'home_0'
+            ok = _run_bootstrap(dist, home_ok, ['--yes', '--activate-soul'])
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertTrue((home_ok / 'profiles' / 'hermes-assistant' / 'SOUL.md').is_file())
+            self.assertFalse((home_ok / 'profiles' / 'hermes-assistant' / '.upgrade-txn.json').exists())
+
+    def test_models_dir_newline_rejected(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
+            home = work / 'hermes'
+            res = _run_bootstrap(dist, home, ['--yes', '--models-dir', str(work / 'bad\nmodels')])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('переводы строк', res.stderr)
+
+    def test_sync_distribution_rejects_source_symlink(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.5', lock_text='pkg==1.0\n')
+            secret = work / 'secret.txt'
+            secret.write_text('SYNTHETIC-PRIVATE\n', encoding='utf-8')
+            (dist / 'skills' / 'hermes-assistant' / 'leaked.txt').symlink_to(secret)
+            home = work / 'hermes'
+            m1 = work / 'm1'
+            m1.mkdir()
+            profile = _seed_v1_profile(home, m1)
+            with self.assertRaisesRegex(ValueError, 'ссылку'):
+                bootstrap.sync_distribution(dist, profile)
+            self.assertFalse((profile / 'skills' / 'hermes-assistant' / 'leaked.txt').exists())
+
+    def test_launcher_rejects_nested_committed_json(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            m1 = work / 'm1'
+            m1.mkdir()
+            profile = _seed_v1_profile(home, m1)
+            launcher = profile / 'skills' / 'hermes-assistant' / 'assistant'
+            (profile / '.upgrade-txn.json').write_text(
+                '{"state": "in_progress", "nested": {"state": "committed"}}\n', encoding='utf-8'
+            )
+            bad = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('не завершено', bad.stderr)
+
+            (profile / '.upgrade-txn.json').write_text('{"state": "committed"}\n', encoding='utf-8')
+            good = subprocess.run(['sh', str(launcher), 'models-dir'], text=True, capture_output=True)
+            self.assertEqual(good.returncode, 0, good.stderr)
 
 
 class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
@@ -889,6 +1145,81 @@ class InstallShCommitPinAndSymlinkTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn('символической ссылкой', res.stderr)
             self.assertEqual((victim / 'keep.txt').read_text(encoding='utf-8'), 'untouched\n')
+
+    def test_install_sh_download_rejects_part_symlink_and_hardlink(self):
+        import hashlib
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            models_dir = work / 'models'
+            models_dir.mkdir()
+            src_payload = work / 'payload.bin'
+            src_payload.write_bytes(b'expected-model-bytes\n')
+            expected_sha = hashlib.sha256(src_payload.read_bytes()).hexdigest()
+
+            sentinel_sym = work / 'sentinel_sym.txt'
+            sentinel_sym.write_text('outside sentinel\n', encoding='utf-8')
+            sentinel_hard = work / 'sentinel_hard.txt'
+            sentinel_hard.write_text('outside sentinel\n', encoding='utf-8')
+
+            dest = models_dir / 'sub' / 'model.bin'
+            dest.parent.mkdir()
+            # Plant old-style .part symlink AND hardlink
+            (models_dir / 'sub' / 'model.bin.part').symlink_to(sentinel_sym)
+            (models_dir / 'sub' / 'hard.bin.part').hardlink_to(sentinel_hard)
+
+            # Extract download() and helpers from install.sh and run with real bash + curl file:// URL
+            install_lines = (ROOT / 'install.sh').read_text(encoding='utf-8').splitlines()
+            start_idx = next(i for i, l in enumerate(install_lines) if l.startswith('reject_symlink()'))
+            end_idx = next(i for i, l in enumerate(install_lines) if l.startswith('model_file_ok()'))
+            funcs = '\n'.join(install_lines[start_idx:end_idx])
+            script = (
+                'set -euo pipefail\n'
+                'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'MODELS_DIR="{models_dir}"\n'
+                'DOWNLOAD_TMP=""\n'
+                f'{funcs}\n'
+                f'download "file://{src_payload}" "{dest}" "{expected_sha}"\n'
+                f'download "file://{src_payload}" "{models_dir / "sub" / "hard.bin"}" "{expected_sha}"\n'
+            )
+            res = subprocess.run(['bash', '-c', script], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(sentinel_sym.read_text(encoding='utf-8'), 'outside sentinel\n')
+            self.assertEqual(sentinel_hard.read_text(encoding='utf-8'), 'outside sentinel\n')
+            self.assertEqual(dest.read_bytes(), b'expected-model-bytes\n')
+            self.assertFalse(dest.is_symlink())
+
+            # Symlink at final destination must be rejected without modifying target
+            sym_dest = models_dir / 'sub' / 'sym_dest.bin'
+            sym_dest.symlink_to(sentinel_sym)
+            bad_script = (
+                'set -euo pipefail\n'
+                'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'MODELS_DIR="{models_dir}"\n'
+                'DOWNLOAD_TMP=""\n'
+                f'{funcs}\n'
+                f'download "file://{src_payload}" "{sym_dest}" "{expected_sha}"\n'
+            )
+            bad_res = subprocess.run(['bash', '-c', bad_script], text=True, capture_output=True)
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn('ссылкой', bad_res.stderr)
+            self.assertEqual(sentinel_sym.read_text(encoding='utf-8'), 'outside sentinel\n')
+
+            # SHA mismatch before publish must fail and leave dest absent
+            wrong_dest = models_dir / 'sub' / 'wrong.bin'
+            sha_script = (
+                'set -euo pipefail\n'
+                'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+                f'MODELS_DIR="{models_dir}"\n'
+                'DOWNLOAD_TMP=""\n'
+                f'{funcs}\n'
+                f'download "file://{src_payload}" "{wrong_dest}" "{"0" * 64}"\n'
+            )
+            sha_res = subprocess.run(['bash', '-c', sha_script], text=True, capture_output=True)
+            self.assertNotEqual(sha_res.returncode, 0)
+            self.assertIn('Контрольная сумма', sha_res.stderr)
+            self.assertFalse(wrong_dest.exists())
+            self.assertEqual(list((models_dir / 'sub').glob('.download.*')), [])
 
 
 if __name__ == '__main__':

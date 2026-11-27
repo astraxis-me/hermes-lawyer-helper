@@ -144,6 +144,15 @@ class SyntheticOCR(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(out.exists())
 
+    def test_apng_is_rejected_without_publishing(self):
+        apng = self.root / "animated.png"
+        self.pages[0].save(apng, save_all=True, append_images=[self.pages[1]], duration=100, loop=0)
+        out = self.root / "apng-out"
+        result = self.run_cli(apng, out)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("APNG", result.stderr)
+        self.assertFalse(out.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

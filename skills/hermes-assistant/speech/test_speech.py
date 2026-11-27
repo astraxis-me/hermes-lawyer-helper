@@ -312,7 +312,7 @@ class GigaAMTests(unittest.TestCase):
         long_wav = self.root / "long.wav"
         with wave.open(str(long_wav), "wb") as out:
             out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-            out.writeframes(b"\0\0" * (16000 * 31))
+            out.writeframes(struct.pack("<h", 1024) * (16000 * 31))
         called = []
 
         class FakeModel:
@@ -351,3 +351,107 @@ class GigaAMTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": None, "transformers": None}):
             with self.assertRaisesRegex(ValueError, "too short"):
                 speech.run(short_wav, model_dir=self.gigaam)
+
+    def test_gigaam_rejects_nan_and_negative_timestamps(self):
+        class BadModel:
+            def eval(self):
+                pass
+
+            def transcribe(self, wav_file, *, word_timestamps):
+                return {"e2e": NS(text="плохо", words=[NS(text="плохо", start=float("nan"), end=-3.0)])}
+
+        fake_torch = NS(set_num_threads=lambda n: None)
+        fake_transformers = NS(AutoModel=NS(from_pretrained=lambda *a, **kw: BadModel()))
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            with self.assertRaisesRegex(ValueError, "invalid interval"):
+                speech.run(self.wav, model_dir=self.gigaam)
+
+    def test_text_without_word_timestamps_marks_partial(self):
+        class PartialModel:
+            def eval(self):
+                pass
+
+            def transcribe_longform(self, wav_file, *, word_timestamps):
+                return {"e2e": NS(segments=[
+                    NS(start=0.0, end=1.5, text="recognized but no timestamps", words=[]),
+                ])}
+
+        fake_torch = NS(set_num_threads=lambda n: None)
+        fake_transformers = NS(AutoModel=NS(from_pretrained=lambda *a, **kw: PartialModel()))
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            out = speech.run(self.wav, model_dir=self.gigaam, longform=True)
+        self.assertEqual(out["timing_status"], "partial")
+        self.assertEqual(out["segments_without_word_timestamps"], [0])
+        self.assertEqual(out["segments"][0]["text"], "recognized but no timestamps")
+        self.assertTrue(out["warnings"])
+
+    def test_digital_silence_skips_whisper_hallucination(self):
+        silent_wav = self.root / "silence.wav"
+        with wave.open(str(silent_wav), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            out.writeframes(b"\0\0" * (16000 * 2))
+        whisper_dir = self.root / "whisper"
+        whisper_dir.mkdir()
+        for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt"):
+            (whisper_dir / name).write_bytes(b"mock")
+
+        def fail_whisper(*a, **kw):
+            raise AssertionError("Whisper should not be invoked on exact digital silence")
+
+        with patch.dict(sys.modules, {"faster_whisper": NS(WhisperModel=fail_whisper)}):
+            out = speech.run(silent_wav, whisper_model=whisper_dir, engine="whisper")
+        self.assertEqual(out["segments"], [])
+        self.assertEqual(out["timing_status"], "complete")
+        self.assertTrue(any("digital silence" in w for w in out["warnings"]))
+
+    def test_timeline_validation_rejects_bounds_and_clamps_tail_padding(self):
+        class BadBoundsModel:
+            def __init__(self, segments):
+                self._segments = segments
+
+            def eval(self):
+                pass
+
+            def transcribe_longform(self, wav_file, *, word_timestamps):
+                return {"e2e": NS(segments=self._segments)}
+
+        fake_torch = NS(set_num_threads=lambda n: None)
+        # 1. Word way beyond duration (998..999 on 2s WAV) rejected
+        m_oob = BadBoundsModel([NS(start=0.0, end=2.0, text="hi", words=[NS(text="hi", start=998.0, end=999.0)])])
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": NS(AutoModel=NS(from_pretrained=lambda *a, **kw: m_oob))}):
+            with self.assertRaisesRegex(ValueError, "exceeds audio duration"):
+                speech.run(self.wav, model_dir=self.gigaam, longform=True)
+
+        # 2. Backward segment chronology rejected
+        m_rev = BadBoundsModel([
+            NS(start=1.2, end=1.8, text="b", words=[NS(text="b", start=1.2, end=1.8)]),
+            NS(start=0.2, end=0.8, text="a", words=[NS(text="a", start=0.2, end=0.8)]),
+        ])
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": NS(AutoModel=NS(from_pretrained=lambda *a, **kw: m_rev))}):
+            with self.assertRaisesRegex(ValueError, "chronology reversed"):
+                speech.run(self.wav, model_dir=self.gigaam, longform=True)
+
+        # 3. Word outside segment rejected
+        m_outside = BadBoundsModel([
+            NS(start=0.0, end=0.5, text="a", words=[NS(text="a", start=1.2, end=1.5)]),
+        ])
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": NS(AutoModel=NS(from_pretrained=lambda *a, **kw: m_outside))}):
+            with self.assertRaisesRegex(ValueError, "outside segment"):
+                speech.run(self.wav, model_dir=self.gigaam, longform=True)
+
+        # 4. Small tail-padding turn (2.06s on 2.0s WAV) is clamped with diagnostic warning
+        m_ok = BadBoundsModel([
+            NS(start=0.0, end=1.8, text="ok", words=[NS(text="ok", start=0.2, end=1.7)]),
+        ])
+        fake_sherpa = self._fake_sherpa([NS(start=0.0, end=2.06, speaker=0)])
+        with patch.dict(sys.modules, {
+            "torch": fake_torch,
+            "transformers": NS(AutoModel=NS(from_pretrained=lambda *a, **kw: m_ok)),
+            "sherpa_onnx": fake_sherpa,
+        }):
+            out = speech.run(
+                self.wav, model_dir=self.gigaam,
+                segmentation_model=self.seg, embedding_model=self.emb, longform=True,
+            )
+        self.assertEqual(out["speaker_turns"], [{"start": 0.0, "end": 2.0, "speaker": 0}])
+        self.assertTrue(any("clamped" in w for w in out["warnings"]))

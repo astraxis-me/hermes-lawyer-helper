@@ -121,6 +121,27 @@ def _published_backups(directory: Path, prefix: str) -> list[Path]:
     ]
 
 
+def _validate_source_tree(root: Path, *, check_soul: bool = False) -> None:
+    """Проверить отсутствие ссылок и спецфайлов в каталоге дистрибутива."""
+    dist_src = root / 'distribution.yaml'
+    if dist_src.is_symlink() or not dist_src.is_file():
+        raise ValueError(f'недопустимый distribution.yaml в дистрибутиве: {dist_src}')
+    if check_soul:
+        soul_src = root / 'SOUL.md.template'
+        if soul_src.is_symlink() or not soul_src.is_file():
+            raise ValueError(f'недопустимый SOUL.md.template в дистрибутиве: {soul_src}')
+    src_skill = root / 'skills' / SKILL
+    if src_skill.is_symlink() or not src_skill.is_dir():
+        raise ValueError(f'недопустимый каталог навыка в дистрибутиве: {src_skill}')
+    for dirpath, dirnames, filenames in os.walk(src_skill, followlinks=False):
+        base = Path(dirpath)
+        for entry_name in (*dirnames, *filenames):
+            entry = base / entry_name
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode) or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                raise ValueError(f'исходный набор содержит ссылку или спецфайл: {entry}')
+
+
 def _validate_profile_paths(profile: Path, *, check_models: bool = False) -> None:
     """Проверить каталог профиля и ключевые пути до блокировки, восстановления и записи."""
     if profile.is_symlink() or not profile.is_dir():
@@ -136,6 +157,8 @@ def _validate_profile_paths(profile: Path, *, check_models: bool = False) -> Non
     dist_dst = profile / 'distribution.yaml'
     if dist_dst.is_symlink():
         raise ValueError(f'distribution.yaml — символическая ссылка, отказываюсь: {dist_dst}')
+    if dist_dst.exists() and not dist_dst.is_file():
+        raise ValueError(f'distribution.yaml не является обычным файлом: {dist_dst}')
     models_path = profile / '.models-path'
     if models_path.is_symlink():
         raise ValueError(f'.models-path — символическая ссылка, отказываюсь: {models_path}')
@@ -144,12 +167,16 @@ def _validate_profile_paths(profile: Path, *, check_models: bool = False) -> Non
     soul = profile / 'SOUL.md'
     if soul.is_symlink():
         raise ValueError(f'SOUL.md — символическая ссылка, отказываюсь: {soul}')
+    if soul.exists() and not soul.is_file():
+        raise ValueError(f'SOUL.md не является обычным файлом: {soul}')
     runtime = profile / '.assistant-venv'
     if runtime.is_symlink():
         raise ValueError(f'.assistant-venv — символическая ссылка, отказываюсь: {runtime}')
     txn_path = profile / TXN_FILE
     if txn_path.is_symlink():
         raise ValueError(f'{TXN_FILE} — символическая ссылка, отказываюсь: {txn_path}')
+    if txn_path.exists() and not txn_path.is_file():
+        raise ValueError(f'{TXN_FILE} не является обычным файлом: {txn_path}')
 
 
 def _acquire_profile_lock(lock_path: Path, profile_name: str) -> int:
@@ -166,6 +193,17 @@ def _acquire_profile_lock(lock_path: Path, profile_name: str) -> int:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f'файл блокировки не является обычным файлом: {lock_path}')
+        if st.st_nlink != 1:
+            raise ValueError(
+                f'файл блокировки имеет жёсткие ссылки (nlink={st.st_nlink}), отказываюсь: {lock_path}'
+            )
+        if st.st_uid != os.getuid():
+            raise ValueError(
+                f'файл блокировки принадлежит другому пользователю (uid={st.st_uid}), отказываюсь: {lock_path}'
+            )
+        lst = lock_path.lstat()
+        if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError(f'файл блокировки был заменён во время открытия: {lock_path}')
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -203,6 +241,7 @@ def _cleanup_stale_files(profile: Path) -> None:
         '.models-path.tmp.*',
         '.models-path.backup-tmp.*',
         '.models-path.prev.*.tmp.*',
+        '.SOUL.md.tmp.*',
         f'{TXN_FILE}.tmp.*',
     ):
         for stale in profile.glob(pattern):
@@ -212,6 +251,37 @@ def _cleanup_stale_files(profile: Path) -> None:
         for pattern in (f'.{SKILL}.prev.*', f'.{SKILL}.stage.*'):
             for stale in skills_dir.glob(pattern):
                 _rm_path(stale)
+
+
+def _parse_valid_txn(txn_path: Path) -> dict:
+    if txn_path.is_symlink() or not txn_path.is_file():
+        raise ValueError(f'повреждённый журнал обновления {txn_path}; автоматический откат отменён')
+    try:
+        parsed = json.loads(txn_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(
+            f'повреждённый журнал обновления {txn_path}; автоматический откат отменён, проверьте профиль вручную'
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f'повреждённый журнал обновления {txn_path}; автоматический откат отменён')
+    if parsed.get('version') != 1 or parsed.get('state') not in ('in_progress', 'committed'):
+        raise ValueError(f'неподдерживаемый формат журнала {txn_path}; автоматический откат отменён')
+    pid = parsed.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise ValueError(f'некорректный pid в журнале {txn_path}; автоматический откат отменён')
+    for flag_key in ('had_skill', 'had_dist', 'had_venv', 'had_models_path', 'had_soul'):
+        if not isinstance(parsed.get(flag_key), bool):
+            raise ValueError(f'некорректное поле {flag_key} в журнале {txn_path}; автоматический откат отменён')
+    expected_backups = {
+        'skill_backup': f'.{SKILL}.prev.{pid}',
+        'dist_backup': f'.distribution.yaml.prev.{pid}',
+        'venv_backup': f'.assistant-venv.prev.{pid}',
+        'models_backup': f'.models-path.prev.{pid}',
+    }
+    for key, expected in expected_backups.items():
+        if parsed.get(key) != expected:
+            raise ValueError(f'некорректное имя backup {key} в журнале {txn_path}; автоматический откат отменён')
+    return parsed
 
 
 def _rollback_from_txn(profile: Path, txn: dict) -> bool:
@@ -246,8 +316,6 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
     elif txn.get('had_venv') is False and runtime.exists() and not runtime.is_symlink():
         _rm_path(runtime)
         restored = True
-    elif runtime.exists() and not runtime.is_symlink() and not (runtime / '.ready').is_file():
-        _rm_path(runtime)
 
     skill_backup_name = _safe_backup_name(txn.get('skill_backup'), f'.{SKILL}')
     skill_backup = (skills_dir / skill_backup_name) if (
@@ -300,23 +368,13 @@ def _recover_orphaned_backups(profile: Path) -> None:
     _validate_profile_paths(profile)
     runtime = profile / '.assistant-venv'
     txn_path = profile / TXN_FILE
-    restored = False
-    if txn_path.exists():
-        txn = None
-        try:
-            parsed = json.loads(txn_path.read_text(encoding='utf-8'))
-            if isinstance(parsed, dict):
-                txn = parsed
-        except (OSError, UnicodeDecodeError, ValueError):
-            txn = None
-        if isinstance(txn, dict) and txn.get('state') == 'committed':
+    if txn_path.exists() or txn_path.is_symlink():
+        txn = _parse_valid_txn(txn_path)
+        if txn['state'] == 'committed':
             _cleanup_stale_files(profile)
             _rm_path(txn_path)
             return
-        if isinstance(txn, dict):
-            restored = _rollback_from_txn(profile, txn)
-        if _restore_newest_backups(profile):
-            restored = True
+        restored = _rollback_from_txn(profile, txn)
         if restored:
             print(f'Восстановлено прежнее состояние после прерванного обновления: {profile}')
         _cleanup_stale_files(profile)
@@ -368,6 +426,7 @@ def sync_distribution(
     root: Path, profile: Path, *, keep_backup: bool = False
 ) -> tuple[Path | None, Path | None]:
     """Обновить файлы дистрибутива в профиле, сохраняя SOUL.md, конфиги и метаданные источника."""
+    _validate_source_tree(root)
     if profile.is_symlink() or not profile.is_dir():
         raise ValueError(f'каталог профиля повреждён или является ссылкой: {profile}')
     src_skill = root / 'skills' / SKILL
@@ -474,9 +533,14 @@ def main():
         )
         if args.wheelhouse is not None and not args.wheelhouse.is_dir():
             raise ValueError('wheelhouse должен быть существующим каталогом')
+        resolved_models_dir = None
+        if args.models_dir is not None:
+            raw_models = str(args.models_dir)
+            resolved_models_dir = str(args.models_dir.resolve())
+            if any(ch in raw_models or ch in resolved_models_dir for ch in ('\n', '\r', '\x00')):
+                raise ValueError('путь к моделям не должен содержать переводы строк или нулевые байты')
+        _validate_source_tree(ROOT, check_soul=args.activate_soul)
         template = (ROOT / 'SOUL.md.template').read_bytes() if args.activate_soul else None
-        if not (ROOT / 'distribution.yaml').is_file():
-            raise ValueError('запускайте из распакованного дистрибутива (distribution.yaml в корне)')
 
         profiles_dir.mkdir(parents=True, exist_ok=True)
         lock_path = profiles_dir / f'.{args.name}.bootstrap.lock'
@@ -501,44 +565,65 @@ def main():
         soul_created = False
         models_tmp = None
         models_backup_tmp = None
+        soul_tmp = None
         txn_path = None
         txn_data = None
+        fresh_profile_created = False
         skill = profile / 'skills' / SKILL
         runtime = profile / '.assistant-venv'
         try:
             _check_target_profile(
                 profiles_dir, profile, reuse_existing=args.reuse_existing, check_models=args.models_dir is not None
             )
-            if not args.reuse_existing:
-                hermes = os.environ.get('HERMES_ASSISTANT_HERMES', 'hermes')
-                env = dict(os.environ)
-                if explicit:
-                    env['HERMES_HOME'] = str(home)
-                install = [hermes, 'profile', 'install', str(ROOT), '--name', args.name]
-                if args.yes:
-                    install.append('--yes')
-                subprocess.run(install, env=env, check=True)
-            else:
+            pid = os.getpid()
+            if args.reuse_existing:
                 _recover_orphaned_backups(profile)
-                pid = os.getpid()
-                txn_path = profile / TXN_FILE
-                txn_data = {
-                    'pid': pid,
-                    'state': 'in_progress',
-                    'had_skill': skill.exists(),
-                    'had_dist': (profile / 'distribution.yaml').is_file(),
-                    'had_venv': runtime.exists(),
-                    'had_models_path': (profile / '.models-path').exists(),
-                    'had_soul': (profile / 'SOUL.md').exists(),
-                    'skill_backup': f'.{SKILL}.prev.{pid}',
-                    'dist_backup': f'.distribution.yaml.prev.{pid}',
-                    'venv_backup': f'.assistant-venv.prev.{pid}',
-                    'models_backup': f'.models-path.prev.{pid}',
-                }
-                _write_json_atomic(txn_path, txn_data)
 
             try:
-                if args.reuse_existing:
+                if not args.reuse_existing:
+                    hermes = os.environ.get('HERMES_ASSISTANT_HERMES', 'hermes')
+                    env = dict(os.environ)
+                    if explicit:
+                        env['HERMES_HOME'] = str(home)
+                    install = [hermes, 'profile', 'install', str(ROOT), '--name', args.name]
+                    if args.yes:
+                        install.append('--yes')
+                    fresh_profile_created = True
+                    subprocess.run(install, env=env, check=True)
+                    _validate_profile_paths(profile, check_models=args.models_dir is not None)
+                    txn_path = profile / TXN_FILE
+                    txn_data = {
+                        'version': 1,
+                        'pid': pid,
+                        'state': 'in_progress',
+                        'had_skill': False,
+                        'had_dist': False,
+                        'had_venv': False,
+                        'had_models_path': False,
+                        'had_soul': False,
+                        'skill_backup': f'.{SKILL}.prev.{pid}',
+                        'dist_backup': f'.distribution.yaml.prev.{pid}',
+                        'venv_backup': f'.assistant-venv.prev.{pid}',
+                        'models_backup': f'.models-path.prev.{pid}',
+                    }
+                    _write_json_atomic(txn_path, txn_data)
+                else:
+                    txn_path = profile / TXN_FILE
+                    txn_data = {
+                        'version': 1,
+                        'pid': pid,
+                        'state': 'in_progress',
+                        'had_skill': skill.exists(),
+                        'had_dist': (profile / 'distribution.yaml').is_file(),
+                        'had_venv': runtime.exists(),
+                        'had_models_path': (profile / '.models-path').exists(),
+                        'had_soul': (profile / 'SOUL.md').exists(),
+                        'skill_backup': f'.{SKILL}.prev.{pid}',
+                        'dist_backup': f'.distribution.yaml.prev.{pid}',
+                        'venv_backup': f'.assistant-venv.prev.{pid}',
+                        'models_backup': f'.models-path.prev.{pid}',
+                    }
+                    _write_json_atomic(txn_path, txn_data)
                     skill_backup, dist_backup = sync_distribution(ROOT, profile, keep_backup=True)
                 if not (skill / LAUNCHER).is_file():
                     raise ValueError('Hermes не положил файлы помощника в ожидаемое место: ' + str(skill))
@@ -560,14 +645,13 @@ def main():
                 if venv_ready:
                     print(f'Окружение уже есть: {runtime}')
                 else:
-                    if runtime.is_dir() and not runtime.is_symlink() and py.exists():
+                    if runtime.is_symlink():
+                        raise ValueError(f'.assistant-venv — символическая ссылка, отказываюсь: {runtime}')
+                    if runtime.exists():
                         venv_backup = profile / f'.assistant-venv.prev.{os.getpid()}'
                         _rm_path(venv_backup)
                         print(f'Сохраняю прежнее окружение для отката и собираю новое: {runtime}')
                         os.replace(runtime, venv_backup)
-                    elif runtime.exists() or runtime.is_symlink():
-                        print(f'Пересобираю незавершённое или устаревшее окружение: {runtime}')
-                        _rm_path(runtime)
                     runtime.mkdir(mode=0o700, exist_ok=True)
                     subprocess.run([sys.executable, '-I', '-m', 'venv', runtime], check=True)
                     pip = [py, '-I', '-m', 'pip', '--isolated', '--no-cache-dir', '--disable-pip-version-check']
@@ -582,7 +666,7 @@ def main():
                         fh.write(lock_hash + '\n')
                         fh.flush()
                         os.fsync(fh.fileno())
-                if args.models_dir is not None:
+                if resolved_models_dir is not None:
                     models_path = profile / '.models-path'
                     if models_path.is_symlink():
                         raise ValueError(f'.models-path — символическая ссылка, отказываюсь: {models_path}')
@@ -598,7 +682,7 @@ def main():
                     models_tmp = profile / f'.models-path.tmp.{os.getpid()}'
                     _rm_path(models_tmp)
                     with models_tmp.open('x', encoding='utf-8') as out:
-                        out.write(str(args.models_dir.resolve()) + '\n')
+                        out.write(resolved_models_dir + '\n')
                         out.flush()
                         os.fsync(out.fileno())
                     os.replace(models_tmp, models_path)
@@ -608,13 +692,32 @@ def main():
                     if soul.is_symlink():
                         raise ValueError(f'SOUL.md — символическая ссылка, отказываюсь: {soul}')
                     if soul.exists():
+                        if not soul.is_file():
+                            raise ValueError(f'SOUL.md не является обычным файлом: {soul}')
                         print(f'SOUL.md уже есть, не трогаю: {soul}')
                     else:
-                        with soul.open('xb') as out:
+                        soul_tmp = profile / f'.SOUL.md.tmp.{os.getpid()}'
+                        _rm_path(soul_tmp)
+                        with soul_tmp.open('xb') as out:
                             out.write(template)
                             out.flush()
                             os.fsync(out.fileno())
-                        soul_created = True
+                        try:
+                            os.link(soul_tmp, soul)
+                            soul_created = True
+                        except FileExistsError:
+                            print(f'SOUL.md уже есть, не трогаю: {soul}')
+                        except OSError as exc:
+                            if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+                                raise
+                            if soul.exists():
+                                print(f'SOUL.md уже есть, не трогаю: {soul}')
+                            else:
+                                os.replace(soul_tmp, soul)
+                                soul_created = True
+                        _rm_path(soul_tmp)
+                        soul_tmp = None
+                        _fsync_dir(profile)
                 if txn_data is not None and txn_path is not None:
                     for sig in (*handled_sigs, signal.SIGINT):
                         signal.signal(sig, signal.SIG_IGN)
@@ -628,33 +731,18 @@ def main():
                     _rm_path(models_tmp)
                 if models_backup_tmp is not None:
                     _rm_path(models_backup_tmp)
-                if txn_data is not None:
+                if soul_tmp is not None:
+                    _rm_path(soul_tmp)
+                if not args.reuse_existing and fresh_profile_created:
+                    if profile.exists() and not profile.is_symlink():
+                        _rm_path(profile)
+                        print('hermes-assistant: установка не удалась, незавершённый профиль удалён.',
+                              file=sys.stderr)
+                elif txn_data is not None:
                     restored = _rollback_from_txn(profile, txn_data)
                     _cleanup_stale_files(profile)
                     if txn_path is not None:
                         _rm_path(txn_path)
-                else:
-                    if models_backup is not None and models_backup.exists():
-                        if not (profile / '.models-path').is_symlink():
-                            os.replace(models_backup, profile / '.models-path')
-                            restored = True
-                    elif models_created and (profile / '.models-path').exists():
-                        _rm_path(profile / '.models-path')
-                    if soul_created and (profile / 'SOUL.md').exists():
-                        _rm_path(profile / 'SOUL.md')
-                    if venv_backup is not None and venv_backup.exists():
-                        _rm_path(runtime)
-                        os.replace(venv_backup, runtime)
-                        restored = True
-                    elif args.reuse_existing and runtime.exists() and not (runtime / '.ready').is_file():
-                        _rm_path(runtime)
-                    if skill_backup is not None and skill_backup.exists():
-                        _rm_path(skill)
-                        os.replace(skill_backup, skill)
-                        restored = True
-                    if dist_backup is not None and dist_backup.exists():
-                        os.replace(dist_backup, profile / 'distribution.yaml')
-                        restored = True
                 if restored:
                     print('hermes-assistant: обновление не удалось, прежние файлы и окружение восстановлены.',
                           file=sys.stderr)

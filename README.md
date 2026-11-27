@@ -7,7 +7,7 @@
 > тонкие обёртки и установщик, чтобы подключить расшифровку голоса и документов к Hermes одной командой.
 > Все заслуги за распознавание — авторам этих проектов. Лицензии и источники — в [NOTICE.md](NOTICE.md).
 
-**Статус: тестовая сборка 0.2.4, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
+**Статус: тестовая сборка 0.2.5, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
 macOS и Windows не поддерживаются.
 
 ## Что умеет
@@ -25,13 +25,13 @@ macOS и Windows не поддерживаются.
 Одной командой:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.4/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.5/install.sh | bash
 ```
 
 Или через git (так можно сначала прочитать скрипт):
 
 ```bash
-git clone --branch v0.2.4 https://github.com/astraxis-me/hermes-lawyer-helper.git
+git clone --branch v0.2.5 https://github.com/astraxis-me/hermes-lawyer-helper.git
 cd hermes-lawyer-helper
 ./install.sh
 ```
@@ -58,7 +58,7 @@ cd hermes-lawyer-helper
 
 ```bash
 sudo apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg libsndfile1 fonts-dejavu-core bzip2
-git clone --branch v0.2.4 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
+git clone --branch v0.2.5 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
 python3.11 bootstrap.py --yes --activate-soul        # нужен именно CPython 3.11
 ```
 
@@ -143,7 +143,7 @@ WAV должен быть моно, 16 кГц, PCM 16 бит. Результат
 
 ```bash
 # Обновить скилл до нового релиза (SOUL.md, config.yaml и модели сохраняются):
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.4/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.5/install.sh | bash
 
 hermes profile delete hermes-assistant        # удалить профиль вместе с окружением
 rm -rf ~/.local/share/hermes-assistant        # удалить модели

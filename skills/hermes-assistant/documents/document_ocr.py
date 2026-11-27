@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -99,6 +100,29 @@ def has_text(text):
     return bool(text.strip())
 
 
+def _is_apng(path):
+    with path.open("rb") as source:
+        sig = source.read(8)
+        if sig != b"\x89PNG\r\n\x1a\n":
+            return False
+        size = path.stat().st_size
+        while True:
+            raw = source.read(8)
+            if not raw:
+                return False
+            if len(raw) < 8:
+                raise PipelineError("Повреждённый PNG-файл.")
+            length, chunk_type = struct.unpack(">I4s", raw)
+            if chunk_type == b"acTL":
+                return True
+            if chunk_type in (b"IDAT", b"IEND"):
+                return False
+            next_pos = source.tell() + length + 4
+            if next_pos > size:
+                raise PipelineError("Повреждённый PNG-файл.")
+            source.seek(next_pos)
+
+
 def input_kind(path):
     if not path.is_file():
         raise PipelineError("Вход должен быть обычным файлом.")
@@ -108,6 +132,8 @@ def input_kind(path):
     if suffix == ".pdf" and b"%PDF-" in header:
         return "pdf"
     if suffix == ".png" and header.startswith(b"\x89PNG\r\n\x1a\n"):
+        if _is_apng(path):
+            raise PipelineError("Анимированный PNG (APNG) не поддерживается; передайте статичное изображение или PDF.")
         return "image"
     if suffix in {".jpg", ".jpeg"} and header.startswith(b"\xff\xd8\xff"):
         return "image"

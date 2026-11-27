@@ -24,23 +24,25 @@ If necessary, convert the first local audio track with FFmpeg, then run the modu
 ```sh
 ffmpeg -nostdin -v error -protocol_whitelist file,pipe -i ./input.mp4 \
   -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le ./input.wav
-HF_HUB_OFFLINE=1 python speech.py ./input.wav \
+( set -C; HF_HUB_OFFLINE=1 python speech.py ./input.wav \
   --model-dir ./models/gigaam-v4 \
   --segmentation-model ./models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx \
   --embedding-model ./models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
-  > transcript.json
+  > ./new-transcript.json )
 ```
 
 Whisper small fallback:
 
 ```sh
-HF_HUB_OFFLINE=1 python speech.py ./input.wav \
+( set -C; HF_HUB_OFFLINE=1 python speech.py ./input.wav \
   --engine whisper \
   --whisper-model ./models/whisper-small \
   --segmentation-model ./models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx \
   --embedding-model ./models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
-  > transcript.json
+  > ./new-transcript.json )
 ```
+
+Always redirect to a new path (`set -C`), or write to a temporary file and rename into place only after exit code `0` and JSON validation; shell redirection truncates/creates the target before `speech.py` starts.
 
 Options:
 - `--engine {gigaam,whisper}`: defaults to `gigaam` (automatically infers `whisper` if only `--whisper-model` is passed).
@@ -49,7 +51,7 @@ Options:
 - `--threads` (default 2), `--language` (GigaAM defaults to `ru`; Whisper auto-detects), and `--num-speakers` only when known (otherwise sherpa clusters automatically using `--cluster-threshold`, default 0.5).
 - `--transcribe-only` explicitly skips both ONNX diarization models. A failed diarization run does not output an ASR-only transcript.
 
-The JSON includes `schema_version`, `engine`, `duration`, `language`, `language_probability` (`null` for GigaAM), `diarization_status`, raw `speaker_turns`, and ASR `segments` with ordered word records. Timestamps are in seconds. Candidate coverage is the fraction of the word interval intersecting the **union** of a speaker's turns, not a probability. `speaker` is an integer cluster ID or `null`:
+The JSON includes `schema_version`, `engine`, `duration`, `language`, `language_probability` (`null` for GigaAM), `diarization_status`, `timing_status` (`complete` or `partial` when any non-empty segment lacks positive-duration word timestamps), `segments_without_word_timestamps`, `warnings`, raw `speaker_turns`, and ASR `segments` with ordered word records. Exact digital silence (all zero PCM samples) short-circuits with empty segments and a warning instead of decoding ASR hallucinations; minor tail padding (`<= 0.15s`) beyond `duration` is clamped with a diagnostic warning, while malformed or out-of-bounds timings fail with exit `1`. Timestamps are in seconds. Candidate coverage is the fraction of the word interval intersecting the **union** of a speaker's turns, not a probability. `speaker` is an integer cluster ID or `null`:
 
 - `assigned`: at least 60% coverage and a lead of at least 20 percentage points over any runner-up, with no concurrent detected voice inside that word.
 - `overlap`: concurrent detected turns from different speakers; keep all candidates, no forced assignment.

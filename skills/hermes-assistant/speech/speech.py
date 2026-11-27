@@ -23,6 +23,8 @@ GIGAAM_REQUIRED_FILES = (
     "vad_config.json",
 )
 _EPS = 1e-9
+_TAIL_PAD_TOL = 0.15
+_WORD_SEG_TOL = 0.05
 
 
 def _check_interval(start: float, end: float) -> None:
@@ -194,30 +196,88 @@ def _recognize_gigaam(
         raw = model.transcribe_longform(str(audio_path), word_timestamps=True)
         head = raw["e2e"] if isinstance(raw, dict) else raw
         for seg in head.segments:
-            start = max(0.0, float(seg.start))
-            end = max(start, float(seg.end))
+            start, end = float(seg.start), float(seg.end)
             _check_interval(start, end)
             begin = len(words)
             for w in seg.words or ():
-                ws = max(0.0, float(w.start))
-                we = max(ws, float(w.end))
-                words.append(Word(ws, we, w.text, None))
+                words.append(Word(float(w.start), float(w.end), w.text, None))
             metadata.append((start, end, seg.text, begin, len(words)))
     else:
         raw = model.transcribe(str(audio_path), word_timestamps=True)
         head = raw["e2e"] if isinstance(raw, dict) else raw
         begin = len(words)
         for w in head.words or ():
-            ws = max(0.0, float(w.start))
-            we = max(ws, float(w.end))
-            words.append(Word(ws, we, w.text, None))
+            words.append(Word(float(w.start), float(w.end), w.text, None))
         if head.text or words:
             seg_start = words[0].start if words else 0.0
-            seg_end = max(seg_start, words[-1].end if words else duration)
+            seg_end = words[-1].end if words else duration
             _check_interval(seg_start, seg_end)
             metadata.append((seg_start, seg_end, head.text, begin, len(words)))
     info = SimpleNamespace(language=language or "ru", language_probability=None)
     return info, metadata, words
+
+
+def _validate_timeline(
+    segments: Sequence[tuple[float, float, str, int, int]],
+    words: Sequence[Word],
+    turns: Sequence[Turn],
+    duration: float,
+) -> tuple[list[tuple[float, float, str, int, int]], list[Word], list[Turn], list[str]]:
+    """Enforce finite, ordered, in-bounds intervals; clamp minor backend tail padding."""
+    warnings: list[str] = []
+    clamped_segments = 0
+    clamped_words = 0
+    clamped_turns = 0
+    dropped_turns = 0
+    validated_segments: list[tuple[float, float, str, int, int]] = []
+    validated_words: list[Word] = []
+    prev_seg_start = 0.0
+
+    for seg_start, seg_end, text, begin, stop in segments:
+        _check_interval(seg_start, seg_end)
+        if seg_start + _EPS < prev_seg_start:
+            raise ValueError(f"segment chronology reversed: {seg_start} < {prev_seg_start}")
+        prev_seg_start = seg_start
+        if seg_start > duration + _EPS or seg_end > duration + _TAIL_PAD_TOL + _EPS:
+            raise ValueError(f"segment interval {seg_start}..{seg_end} exceeds audio duration {duration:.3f}s")
+        if seg_end > duration:
+            seg_end = duration
+            clamped_segments += 1
+        new_begin = len(validated_words)
+        for w in words[begin:stop]:
+            ws, we = w.start, w.end
+            if ws > duration + _EPS or we > duration + _TAIL_PAD_TOL + _EPS:
+                raise ValueError(f"word interval {ws}..{we} exceeds audio duration {duration:.3f}s")
+            if we > duration:
+                we = duration
+                clamped_words += 1
+            if ws < seg_start - _WORD_SEG_TOL - _EPS or we > seg_end + _WORD_SEG_TOL + _EPS:
+                raise ValueError(f"word interval {ws}..{we} falls outside segment {seg_start}..{seg_end}")
+            validated_words.append(Word(ws, we, w.text, w.probability) if we != w.end else w)
+        validated_segments.append((seg_start, seg_end, text, new_begin, len(validated_words)))
+
+    validated_turns: list[Turn] = []
+    for t in turns:
+        if t.start > duration + _TAIL_PAD_TOL + _EPS or t.end > duration + _TAIL_PAD_TOL + _EPS:
+            raise ValueError(f"speaker turn {t.start}..{t.end} exceeds audio duration {duration:.3f}s")
+        if t.start >= duration - _EPS:
+            dropped_turns += 1
+            continue
+        if t.end > duration:
+            validated_turns.append(Turn(t.start, duration, t.speaker))
+            clamped_turns += 1
+        else:
+            validated_turns.append(t)
+
+    if clamped_segments:
+        warnings.append(f"clamped {clamped_segments} segment(s) exceeding audio duration by <= {_TAIL_PAD_TOL:.2f}s")
+    if clamped_words:
+        warnings.append(f"clamped {clamped_words} word(s) exceeding audio duration by <= {_TAIL_PAD_TOL:.2f}s")
+    if clamped_turns:
+        warnings.append(f"clamped {clamped_turns} speaker turn(s) exceeding audio duration by <= {_TAIL_PAD_TOL:.2f}s")
+    if dropped_turns:
+        warnings.append(f"dropped {dropped_turns} trailing speaker turn(s) starting at/after audio duration")
+    return validated_segments, validated_words, validated_turns, warnings
 
 
 def _diarize(sherpa, samples, segmentation: Path, embedding: Path, threads: int,
@@ -305,16 +365,41 @@ def run(
             import sherpa_onnx as sherpa
         except ImportError as exc:
             raise RuntimeError("sherpa-onnx is required for diarization; see README.md") from exc
+    if not samples.any():
+        return {
+            "schema_version": 1,
+            "engine": engine,
+            "duration": duration,
+            "language": language or ("ru" if engine == "gigaam" else None),
+            "language_probability": None,
+            "diarization_status": "not_requested" if diar_models is None else "completed",
+            "timing_status": "complete",
+            "segments_without_word_timestamps": [],
+            "warnings": ["digital silence detected (all PCM samples are zero); skipped ASR/diarization"],
+            "speaker_turns": [],
+            "segments": [],
+        }
+
     if engine == "gigaam":
         info, segments, words = _recognize_gigaam(audio_path, duration, model, threads, language, longform)
     else:
         info, segments, words = _recognize(samples, model, threads, language)
     turns = []
+    if diar_models is not None:
+        turns = _diarize(sherpa, samples, *diar_models, threads, num_speakers, cluster_threshold)
+    segments, words, turns, warnings = _validate_timeline(segments, words, turns, duration)
     if diar_models is None:
         attribution = [Attribution(w, "not_requested") for w in words]
     else:
-        turns = _diarize(sherpa, samples, *diar_models, threads, num_speakers, cluster_threshold)
         attribution = attribute(words, turns)
+
+    missing_word_segments = [
+        idx for idx, (_, _, text, begin, stop) in enumerate(segments)
+        if text.strip() and not any(w.end > w.start for w in words[begin:stop])
+    ]
+    timing_status = "partial" if missing_word_segments else "complete"
+    if missing_word_segments:
+        warnings.append(f"segments without word timestamps: {missing_word_segments}")
 
     def word_record(row: Attribution) -> dict:
         return {**asdict(row.word), "speaker": row.speaker, "status": row.status,
@@ -327,6 +412,9 @@ def run(
         "language": info.language,
         "language_probability": None if info.language_probability is None else float(info.language_probability),
         "diarization_status": "not_requested" if diar_models is None else "completed",
+        "timing_status": timing_status,
+        "segments_without_word_timestamps": missing_word_segments,
+        "warnings": warnings,
         "speaker_turns": [asdict(t) for t in turns],
         "segments": [{"start": start, "end": end, "text": text,
                       "words": [word_record(w) for w in attribution[begin:stop]]}

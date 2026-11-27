@@ -7,9 +7,11 @@ if [ ! -x "$py" ] || [ ! -f "$profile/.assistant-venv/.ready" ]; then
     printf '%s\n' 'Окружение помощника не найдено или установка не завершена: запустите install.sh (или bootstrap.py) из репозитория hermes-lawyer-helper.' >&2
     exit 1
 fi
-if [ -f "$profile/.upgrade-txn.json" ] && ! grep -Fq '"state": "committed"' "$profile/.upgrade-txn.json" 2>/dev/null; then
-    printf '%s\n' 'Обновление помощника не завершено (или идёт сейчас): дождитесь завершения или повторно запустите install.sh (или bootstrap.py).' >&2
-    exit 1
+if [ -e "$profile/.upgrade-txn.json" ] || [ -L "$profile/.upgrade-txn.json" ]; then
+    if [ -L "$profile/.upgrade-txn.json" ] || [ ! -f "$profile/.upgrade-txn.json" ] || ! "$py" -E -s -B -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if isinstance(d, dict) and d.get("state") == "committed" else 1)' "$profile/.upgrade-txn.json" 2>/dev/null; then
+        printf '%s\n' 'Обновление помощника не завершено (или идёт сейчас): дождитесь завершения или повторно запустите install.sh (или bootstrap.py).' >&2
+        exit 1
+    fi
 fi
 case "${1:-}" in
     speech)
