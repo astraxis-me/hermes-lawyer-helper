@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0
 Или через git (так можно сначала прочитать скрипт):
 
 ```bash
-git clone https://github.com/astraxis-me/hermes-lawyer-helper.git
+git clone --branch v0.1.2 https://github.com/astraxis-me/hermes-lawyer-helper.git
 cd hermes-lawyer-helper
 ./install.sh
 ```
@@ -57,7 +57,7 @@ cd hermes-lawyer-helper
 
 ```bash
 sudo apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng poppler-utils ffmpeg fonts-dejavu-core bzip2
-git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
+git clone --branch v0.1.2 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper
 python3.11 bootstrap.py --yes --activate-soul        # нужен именно CPython 3.11
 ```
 
@@ -133,12 +133,14 @@ WAV должен быть моно, 16 кГц, PCM 16 бит. Результат
 - Linux x86-64, CPython 3.11, Hermes Agent 0.23.4+; Tesseract 5 желателен (на Ubuntu 22.04 в apt версия 4.x — будет предупреждение).
 - Whisper small даёт посредственное качество на шумных записях и редких терминах.
 - Полная запись целиком читается в память; для очень длинных файлов делите их.
-- Нет автообновления моделей и нет опубликованного канала обновлений, кроме самого репозитория (`hermes profile update hermes-assistant`).
+- Нет автообновления моделей и фонового автообновления скилла — для обновления повторно запустите `install.sh` нового тега.
 
 ## Обновление и удаление
 
 ```bash
-hermes profile update hermes-assistant        # подтянуть новую версию скилла (если репозиторий установлен из git-url)
+# Обновить скилл до нового релиза (SOUL.md, config.yaml и модели сохраняются):
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.2/install.sh | bash
+
 hermes profile delete hermes-assistant        # удалить профиль вместе с окружением
 rm -rf ~/.local/share/hermes-assistant        # удалить модели
 ```
