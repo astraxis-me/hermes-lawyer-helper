@@ -11,12 +11,19 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
 SKILL = 'hermes-assistant'
 LAUNCHER = 'assistant'
+
+
+class _Terminated(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f'прервано сигналом {signum}')
+        self.signum = signum
 
 
 def hermes_root():
@@ -40,6 +47,50 @@ def _rm_path(path: Path) -> None:
         shutil.rmtree(path)
     elif path.exists() or path.is_symlink():
         path.unlink()
+
+
+def _newest(paths: list[Path]) -> Path | None:
+    if not paths:
+        return None
+    return max(paths, key=lambda p: p.lstat().st_mtime_ns)
+
+
+def _recover_orphaned_backups(profile: Path) -> None:
+    """Восстановить резервные копии после аварийного прерывания (например, SIGKILL) и убрать хвосты."""
+    runtime = profile / '.assistant-venv'
+    skills_dir = profile / 'skills'
+    venv_prev = _newest(list(profile.glob('.assistant-venv.prev.*')))
+    skill_prev = (_newest(list(skills_dir.glob(f'.{SKILL}.prev.*')))
+                  if skills_dir.is_dir() and not skills_dir.is_symlink() else None)
+    dist_prev = _newest(list(profile.glob('.distribution.yaml.prev.*')))
+    models_prev = _newest(list(profile.glob('.models-path.prev.*')))
+    if not (runtime / '.ready').is_file() and any(
+        p is not None for p in (venv_prev, skill_prev, dist_prev, models_prev)
+    ):
+        _rm_path(runtime)
+        if venv_prev is not None:
+            os.replace(venv_prev, runtime)
+        if skill_prev is not None:
+            _rm_path(skills_dir / SKILL)
+            os.replace(skill_prev, skills_dir / SKILL)
+        if dist_prev is not None and not (profile / 'distribution.yaml').is_symlink():
+            os.replace(dist_prev, profile / 'distribution.yaml')
+        if models_prev is not None and not (profile / '.models-path').is_symlink():
+            os.replace(models_prev, profile / '.models-path')
+        print(f'Восстановлено прежнее состояние после прерванного обновления: {profile}')
+    for pattern in (
+        '.assistant-venv.prev.*',
+        '.distribution.yaml.prev.*',
+        '.distribution.yaml.tmp.*',
+        '.models-path.prev.*',
+        '.models-path.tmp.*',
+    ):
+        for stale in profile.glob(pattern):
+            _rm_path(stale)
+    if skills_dir.is_dir() and not skills_dir.is_symlink():
+        for pattern in (f'.{SKILL}.prev.*', f'.{SKILL}.stage.*'):
+            for stale in skills_dir.glob(pattern):
+                _rm_path(stale)
 
 
 def _parse_yaml_blocks(text: str) -> list[tuple[str, str]]:
@@ -172,94 +223,152 @@ def main():
         template = (ROOT / 'SOUL.md.template').read_bytes() if args.activate_soul else None
         if not (ROOT / 'distribution.yaml').is_file():
             raise ValueError('запускайте из распакованного дистрибутива (distribution.yaml в корне)')
+        prev_handlers = {}
+        handled_sigs = [sig for sig in (getattr(signal, 'SIGTERM', None), getattr(signal, 'SIGHUP', None))
+                        if sig is not None]
+
+        def _on_term(signum, _frame):
+            raise _Terminated(signum)
+
+        for sig in handled_sigs:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_term)
+
         skill_backup = None
         dist_backup = None
         venv_backup = None
-        if not args.reuse_existing:
-            hermes = os.environ.get('HERMES_ASSISTANT_HERMES', 'hermes')
-            env = dict(os.environ)
-            if explicit:
-                env['HERMES_HOME'] = str(home)
-            install = [hermes, 'profile', 'install', str(ROOT), '--name', args.name]
-            if args.yes:
-                install.append('--yes')
-            subprocess.run(install, env=env, check=True)
-        else:
-            skill_backup, dist_backup = sync_distribution(ROOT, profile, keep_backup=True)
+        models_backup = None
+        models_created = False
+        soul_created = False
+        models_tmp = None
         skill = profile / 'skills' / SKILL
         runtime = profile / '.assistant-venv'
         try:
-            if not (skill / LAUNCHER).is_file():
-                raise ValueError('Hermes не положил файлы помощника в ожидаемое место: ' + str(skill))
-            lockfile = skill / 'requirements.lock'
-            lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()
-            ready_marker = runtime / '.ready'
-            py = runtime / 'bin' / 'python'
-            marker_text = None
-            if ready_marker.is_file():
-                try:
-                    marker_text = ready_marker.read_text(encoding='utf-8').strip()
-                except (OSError, UnicodeDecodeError):
-                    marker_text = None
-            venv_ready = (
-                py.exists()
-                and os.access(py, os.X_OK)
-                and marker_text == lock_hash
-            )
-            if venv_ready:
-                print(f'Окружение уже есть: {runtime}')
+            if not args.reuse_existing:
+                hermes = os.environ.get('HERMES_ASSISTANT_HERMES', 'hermes')
+                env = dict(os.environ)
+                if explicit:
+                    env['HERMES_HOME'] = str(home)
+                install = [hermes, 'profile', 'install', str(ROOT), '--name', args.name]
+                if args.yes:
+                    install.append('--yes')
+                subprocess.run(install, env=env, check=True)
             else:
-                if runtime.is_dir() and not runtime.is_symlink() and py.exists():
-                    venv_backup = profile / f'.assistant-venv.prev.{os.getpid()}'
-                    _rm_path(venv_backup)
-                    print(f'Сохраняю прежнее окружение для отката и собираю новое: {runtime}')
-                    os.replace(runtime, venv_backup)
-                elif runtime.exists() or runtime.is_symlink():
-                    print(f'Пересобираю незавершённое или устаревшее окружение: {runtime}')
+                _recover_orphaned_backups(profile)
+                skill_backup, dist_backup = sync_distribution(ROOT, profile, keep_backup=True)
+
+            try:
+                if not (skill / LAUNCHER).is_file():
+                    raise ValueError('Hermes не положил файлы помощника в ожидаемое место: ' + str(skill))
+                lockfile = skill / 'requirements.lock'
+                lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+                ready_marker = runtime / '.ready'
+                py = runtime / 'bin' / 'python'
+                marker_text = None
+                if ready_marker.is_file():
+                    try:
+                        marker_text = ready_marker.read_text(encoding='utf-8').strip()
+                    except (OSError, UnicodeDecodeError):
+                        marker_text = None
+                venv_ready = (
+                    py.exists()
+                    and os.access(py, os.X_OK)
+                    and marker_text == lock_hash
+                )
+                if venv_ready:
+                    print(f'Окружение уже есть: {runtime}')
+                else:
+                    if runtime.is_dir() and not runtime.is_symlink() and py.exists():
+                        venv_backup = profile / f'.assistant-venv.prev.{os.getpid()}'
+                        _rm_path(venv_backup)
+                        print(f'Сохраняю прежнее окружение для отката и собираю новое: {runtime}')
+                        os.replace(runtime, venv_backup)
+                    elif runtime.exists() or runtime.is_symlink():
+                        print(f'Пересобираю незавершённое или устаревшее окружение: {runtime}')
+                        _rm_path(runtime)
+                    runtime.mkdir(mode=0o700, exist_ok=True)
+                    subprocess.run([sys.executable, '-I', '-m', 'venv', runtime], check=True)
+                    pip = [py, '-I', '-m', 'pip', '--isolated', '--no-cache-dir', '--disable-pip-version-check']
+                    source = (['--no-index', '--find-links', str(args.wheelhouse.resolve())] if args.wheelhouse else
+                              ['--index-url', 'https://pypi.org/simple',
+                               '--extra-index-url', 'https://download.pytorch.org/whl/cpu'])
+                    pip_env = {**os.environ, 'PIP_CONFIG_FILE': os.devnull}
+                    subprocess.run([*pip, 'install', '--require-hashes', '--only-binary=:all:', *source,
+                                    '-r', lockfile], env=pip_env, check=True)
+                    subprocess.run([*pip, 'check'], env=pip_env, check=True)
+                    ready_marker.write_text(lock_hash + '\n', encoding='utf-8')
+                if args.models_dir is not None:
+                    models_path = profile / '.models-path'
+                    if models_path.is_symlink():
+                        raise ValueError(f'.models-path — символическая ссылка, отказываюсь: {models_path}')
+                    if models_path.is_file():
+                        models_backup = profile / f'.models-path.prev.{os.getpid()}'
+                        _rm_path(models_backup)
+                        shutil.copy2(models_path, models_backup)
+                    elif models_path.exists():
+                        raise ValueError(f'.models-path не является обычным файлом: {models_path}')
+                    else:
+                        models_created = True
+                    models_tmp = profile / f'.models-path.tmp.{os.getpid()}'
+                    _rm_path(models_tmp)
+                    with models_tmp.open('x', encoding='utf-8') as out:
+                        out.write(str(args.models_dir.resolve()) + '\n')
+                    os.replace(models_tmp, models_path)
+                    models_tmp = None
+                if template is not None:
+                    soul = profile / 'SOUL.md'
+                    if soul.is_symlink():
+                        raise ValueError(f'SOUL.md — символическая ссылка, отказываюсь: {soul}')
+                    if soul.exists():
+                        print(f'SOUL.md уже есть, не трогаю: {soul}')
+                    else:
+                        with soul.open('xb') as out:
+                            out.write(template)
+                        soul_created = True
+            except BaseException:
+                for sig in (*handled_sigs, signal.SIGINT):
+                    signal.signal(sig, signal.SIG_IGN)
+                restored = False
+                if models_tmp is not None:
+                    _rm_path(models_tmp)
+                if models_backup is not None and models_backup.exists():
+                    if not (profile / '.models-path').is_symlink():
+                        os.replace(models_backup, profile / '.models-path')
+                        restored = True
+                elif models_created and (profile / '.models-path').exists():
+                    _rm_path(profile / '.models-path')
+                if soul_created and (profile / 'SOUL.md').exists():
+                    _rm_path(profile / 'SOUL.md')
+                if venv_backup is not None and venv_backup.exists():
                     _rm_path(runtime)
-                runtime.mkdir(mode=0o700, exist_ok=True)
-                subprocess.run([sys.executable, '-I', '-m', 'venv', runtime], check=True)
-                pip = [py, '-I', '-m', 'pip', '--isolated', '--no-cache-dir', '--disable-pip-version-check']
-                source = (['--no-index', '--find-links', str(args.wheelhouse.resolve())] if args.wheelhouse else
-                          ['--index-url', 'https://pypi.org/simple',
-                           '--extra-index-url', 'https://download.pytorch.org/whl/cpu'])
-                pip_env = {**os.environ, 'PIP_CONFIG_FILE': os.devnull}
-                subprocess.run([*pip, 'install', '--require-hashes', '--only-binary=:all:', *source,
-                                '-r', lockfile], env=pip_env, check=True)
-                subprocess.run([*pip, 'check'], env=pip_env, check=True)
-                ready_marker.write_text(lock_hash + '\n', encoding='utf-8')
-        except BaseException:
-            restored = False
-            if venv_backup is not None and venv_backup.exists():
-                _rm_path(runtime)
-                os.replace(venv_backup, runtime)
-                restored = True
-            elif args.reuse_existing and runtime.exists() and not (runtime / '.ready').is_file():
-                _rm_path(runtime)
-            if skill_backup is not None and skill_backup.exists():
-                _rm_path(skill)
-                os.replace(skill_backup, skill)
-                restored = True
-            if dist_backup is not None and dist_backup.exists():
-                os.replace(dist_backup, profile / 'distribution.yaml')
-                restored = True
-            if restored:
-                print('hermes-assistant: обновление не удалось, прежние файлы и окружение восстановлены.',
-                      file=sys.stderr)
-            raise
-        for leftover in (venv_backup, skill_backup, dist_backup):
-            if leftover is not None:
-                _rm_path(leftover)
-        if args.models_dir is not None:
-            (profile / '.models-path').write_text(str(args.models_dir.resolve()) + '\n', encoding='utf-8')
-        if template is not None:
-            soul = profile / 'SOUL.md'
-            if soul.exists():
-                print(f'SOUL.md уже есть, не трогаю: {soul}')
-            else:
-                with soul.open('xb') as out:
-                    out.write(template)
-        print(f'Цифровой помощник Hermes установлен: {skill / LAUNCHER}')
+                    os.replace(venv_backup, runtime)
+                    restored = True
+                elif args.reuse_existing and runtime.exists() and not (runtime / '.ready').is_file():
+                    _rm_path(runtime)
+                if skill_backup is not None and skill_backup.exists():
+                    _rm_path(skill)
+                    os.replace(skill_backup, skill)
+                    restored = True
+                if dist_backup is not None and dist_backup.exists():
+                    os.replace(dist_backup, profile / 'distribution.yaml')
+                    restored = True
+                if restored:
+                    print('hermes-assistant: обновление не удалось, прежние файлы и окружение восстановлены.',
+                          file=sys.stderr)
+                raise
+            for leftover in (venv_backup, skill_backup, dist_backup, models_backup):
+                if leftover is not None:
+                    _rm_path(leftover)
+            print(f'Цифровой помощник Hermes установлен: {skill / LAUNCHER}')
+        finally:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
+    except _Terminated as exc:
+        print(f'hermes-assistant: {exc}', file=sys.stderr)
+        sys.exit(128 + exc.signum)
+    except KeyboardInterrupt:
+        print('hermes-assistant: прервано пользователем.', file=sys.stderr)
+        sys.exit(130)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'hermes-assistant: {exc}\n')
 
