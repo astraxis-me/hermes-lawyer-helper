@@ -1,7 +1,7 @@
 ---
 name: hermes-assistant
 description: Цифровой помощник Hermes — локальная расшифровка аудио и видео (с разметкой голосов) и распознавание текста со сканов и фото документов (OCR). Handle transcription, diarization, and OCR safely.
-version: 0.2.0
+version: 0.2.1
 metadata:
   hermes:
     tags: [transcription, diarization, ocr, documents]

@@ -9,7 +9,10 @@
 | Компонент | Для чего | Лицензия | Источник |
 | --- | --- | --- | --- |
 | Hermes Agent (Nous Research) | агент, в который ставится профиль | MIT | https://github.com/NousResearch/hermes-agent |
-| faster-whisper (SYSTRAN) | расшифровка речи | MIT | https://github.com/SYSTRAN/faster-whisper |
+| GigaAM-v4 (`modeling_gigaam.py`, код модели) | основной движок расшифровки речи | MIT | https://huggingface.co/ai-sage/GigaAM-v4 |
+| PyTorch и torchaudio | среда выполнения GigaAM-v4 на CPU | BSD-3-Clause | https://pytorch.org/ |
+| Transformers (Hugging Face) | загрузка и запуск GigaAM-v4 | Apache-2.0 | https://github.com/huggingface/transformers |
+| faster-whisper (SYSTRAN) | запасной движок расшифровки речи | MIT | https://github.com/SYSTRAN/faster-whisper |
 | CTranslate2 | движок для faster-whisper | MIT | https://github.com/OpenNMT/CTranslate2 |
 | sherpa-onnx (k2-fsa) | разметка голосов (диаризация) | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | ONNX Runtime | движок для sherpa-onnx | MIT | https://github.com/microsoft/onnxruntime |
@@ -26,7 +29,8 @@ Poppler и FFmpeg вызываются как отдельные програм�
 
 | Модель | Источник | Лицензия по данным источника |
 | --- | --- | --- |
-| Whisper small (OpenAI), в формате CTranslate2 | https://huggingface.co/Systran/faster-whisper-small (ревизия 536b066) | MIT (карточка модели) |
+| GigaAM-v4 (Salute / ai-sage), ревизия `rnnt` (коммит `9fe3ebf50c9e0cce5eed60d546938632238b6a96`) | https://huggingface.co/ai-sage/GigaAM-v4 | MIT (LICENSE в репозитории модели) |
+| Whisper small (OpenAI), в формате CTranslate2 *(опционально)* | https://huggingface.co/Systran/faster-whisper-small (ревизия 536b066) | MIT (карточка модели) |
 | pyannote segmentation 3.0, ONNX | https://github.com/k2-fsa/sherpa-onnx/releases (speaker-segmentation-models) | MIT (CNRS); оригинальный чекпойнт на Hugging Face закрыт, используется публичный ONNX из sherpa-onnx |
 | 3D-Speaker ERes2Net (base, 16 кГц), ONNX | https://github.com/k2-fsa/sherpa-onnx/releases (speaker-recongition-models) | Apache-2.0 для исходного чекпойнта по ответу сопровождающего (https://github.com/modelscope/3D-Speaker/issues/268); происхождение и состав уведомлений именно этого преобразованного ONNX-файла не подтверждены |
 

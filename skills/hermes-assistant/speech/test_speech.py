@@ -342,3 +342,12 @@ class GigaAMTests(unittest.TestCase):
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
             speech.main([str(self.wav), "--engine", "gigaam", "--whisper-model", str(self.gigaam), "--transcribe-only"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_gigaam_too_short_wav_errors_cleanly(self):
+        short_wav = self.root / "short10ms.wav"
+        with wave.open(str(short_wav), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            out.writeframes(b"\0\0" * 160)
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaisesRegex(ValueError, "too short"):
+                speech.run(short_wav, model_dir=self.gigaam)

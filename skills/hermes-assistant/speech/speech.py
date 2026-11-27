@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 SAMPLE_RATE = 16_000
+GIGAAM_MIN_SAMPLES = 320
 GIGAAM_SHORT_LIMIT = 30.0
 GIGAAM_REQUIRED_FILES = (
     "config.json",
@@ -293,6 +294,11 @@ def run(
     audio_path = _file(audio)
     samples = _read_wav(audio_path)
     duration = len(samples) / SAMPLE_RATE
+    if engine == "gigaam" and len(samples) < GIGAAM_MIN_SAMPLES:
+        raise ValueError(
+            f"audio is too short for GigaAM ({len(samples)} samples / {duration * 1000:.1f} ms; "
+            f"minimum {GIGAAM_MIN_SAMPLES} samples / {GIGAAM_MIN_SAMPLES / SAMPLE_RATE * 1000:.0f} ms)"
+        )
     if diar_models is not None:
         # Fail early if the requested engine is missing; never silently fall back to ASR-only.
         try:
