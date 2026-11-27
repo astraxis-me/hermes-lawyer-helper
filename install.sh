@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Цифровой помощник Hermes 0.1.1 — установщик для Linux x86-64 (Ubuntu/Debian).
+# Цифровой помощник Hermes 0.1.2 — установщик для Linux x86-64 (Ubuntu/Debian).
 #
-#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.1/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.2/install.sh | bash
 # или
 #   git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
 #
@@ -12,7 +12,11 @@
 set -euo pipefail
 
 REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
-REPO_REF="${HERMES_ASSISTANT_REF:-v0.1.1}"
+REPO_REF="${HERMES_ASSISTANT_REF:-v0.1.2}"
+REPO_COMMIT="${HERMES_ASSISTANT_COMMIT:-}"
+UV_VERSION="0.13.10"
+UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+UV_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
 PROFILE_NAME="hermes-assistant"
 MODELS_DIR="${HERMES_ASSISTANT_MODELS:-${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models}"
 HF_BASE="${HF_ENDPOINT:-https://huggingface.co}"
@@ -42,7 +46,7 @@ USAGE
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --models-dir) [ "$#" -ge 2 ] || die "--models-dir требует путь"; MODELS_DIR="$2"; shift 2 ;;
+        --models-dir) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--models-dir требует непустой путь"; MODELS_DIR="$2"; shift 2 ;;
         --skip-apt) SKIP_APT=1; shift ;;
         --skip-models) SKIP_MODELS=1; shift ;;
         --no-hermes) SKIP_HERMES=1; shift ;;
@@ -51,6 +55,7 @@ while [ "$#" -gt 0 ]; do
         *) usage >&2; die "неизвестный параметр: $1" ;;
     esac
 done
+[ -n "$MODELS_DIR" ] || die "Каталог моделей не может быть пустым."
 
 export PATH="$HOME/.local/bin:$PATH"
 SUDO=""
@@ -96,14 +101,19 @@ if [ -z "$SRC" ]; then
     fi
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/hermes-assistant/src"
     if [ -d "$cache/.git" ]; then
-        info "Обновляю $cache"
+        info "Обновляю $cache ($REPO_REF)"
         git -C "$cache" remote set-url origin "$REPO_URL"
-        git -C "$cache" fetch --quiet --depth 1 origin "$REPO_REF"
-        git -C "$cache" checkout --quiet --detach FETCH_HEAD
     else
-        mkdir -p "$(dirname "$cache")"
-        info "Клонирую $REPO_URL"
-        git clone --quiet --depth 1 --branch "$REPO_REF" "$REPO_URL" "$cache"
+        mkdir -p "$cache"
+        info "Клонирую $REPO_URL ($REPO_REF)"
+        git -C "$cache" init -q
+        git -C "$cache" remote add origin "$REPO_URL"
+    fi
+    git -C "$cache" fetch --quiet --depth 1 origin "$REPO_REF"
+    git -C "$cache" checkout --quiet --detach FETCH_HEAD
+    if [ -n "$REPO_COMMIT" ]; then
+        actual_commit="$(git -C "$cache" rev-parse HEAD)"
+        [ "$actual_commit" = "$REPO_COMMIT" ] || die "Коммит $REPO_REF ($actual_commit) не совпал с ожидаемым $REPO_COMMIT."
     fi
     SRC="$cache"
 fi
@@ -120,7 +130,7 @@ else
         || die "Не нашёл apt-get. Поставьте вручную: tesseract (языки rus, eng), poppler-utils, ffmpeg, bzip2, curl — и запустите с --skip-apt."
     missing=""
     for p in $PKGS; do
-        dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
+        [ "$(dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null || true)" = "install ok installed" ] || missing="$missing $p"
     done
     if [ -z "$missing" ]; then
         info "Всё уже установлено."
@@ -158,8 +168,18 @@ if command -v python3.11 >/dev/null 2>&1 && is_py311 "$(command -v python3.11)";
 fi
 if [ -z "$PY" ]; then
     if ! command -v uv >/dev/null 2>&1; then
-        info "Ставлю uv (менеджер Python, официальный установщик https://astral.sh/uv)"
-        curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >/dev/null
+        info "Ставлю uv ${UV_VERSION} (релиз GitHub с проверкой SHA-256)"
+        uv_tmp="$(mktemp -d)"
+        curl -fLsS --retry 4 --retry-delay 3 -o "$uv_tmp/uv.tar.gz" "$UV_URL" \
+            || { rm -rf "$uv_tmp"; die "Не удалось скачать uv ${UV_VERSION}."; }
+        echo "$UV_SHA256  $uv_tmp/uv.tar.gz" | sha256sum -c --quiet - \
+            || { rm -rf "$uv_tmp"; die "Контрольная сумма архива uv ${UV_VERSION} не совпала."; }
+        tar -xzf "$uv_tmp/uv.tar.gz" -C "$uv_tmp"
+        uv_bin="$(find "$uv_tmp" -type f -name uv | head -n1)"
+        [ -n "$uv_bin" ] || { rm -rf "$uv_tmp"; die "В архиве uv не найден бинарник uv."; }
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 "$uv_bin" "$HOME/.local/bin/uv"
+        rm -rf "$uv_tmp"
         export PATH="$HOME/.local/bin:$PATH"
     fi
     command -v uv >/dev/null 2>&1 || die "Не удалось поставить uv. Поставьте Python 3.11 вручную и запустите снова."
@@ -201,7 +221,7 @@ else
     info "Whisper small (Systran/faster-whisper-small, ревизия ${WHISPER_REV:0:7}), основной файл ~484 МБ"
     for f in config.json tokenizer.json vocabulary.txt model.bin; do
         if ! model_file_ok "whisper-small/$f"; then
-            rm -f "$MODELS_DIR/whisper-small/$f" "$MODELS_DIR/whisper-small/$f.part"
+            rm -f "$MODELS_DIR/whisper-small/$f"
             download "$HF_BASE/Systran/faster-whisper-small/resolve/$WHISPER_REV/$f" "$MODELS_DIR/whisper-small/$f"
         fi
     done
@@ -209,7 +229,7 @@ else
         info "Модель разметки голосов (segmentation), ~7 МБ"
         rm -f "$MODELS_DIR/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
         tmp="$MODELS_DIR/.segmentation.tar.bz2"
-        rm -f "$tmp" "$tmp.part"
+        rm -f "$tmp"
         download "$SEG_URL" "$tmp"
         echo "$SEG_SHA  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; die "Контрольная сумма архива segmentation не совпала."; }
         tar -xjf "$tmp" -C "$MODELS_DIR"
@@ -217,7 +237,7 @@ else
     fi
     if ! model_file_ok "$EMB_NAME"; then
         info "Модель голосовых отпечатков (embedding), ~40 МБ"
-        rm -f "$MODELS_DIR/$EMB_NAME" "$MODELS_DIR/$EMB_NAME.part"
+        rm -f "$MODELS_DIR/$EMB_NAME"
         download "$EMB_URL" "$MODELS_DIR/$EMB_NAME"
     fi
     if models_ok; then
@@ -237,7 +257,7 @@ else
     ROOT_HOME="$("$PY" "$SRC/bootstrap.py" --print-root)"
     args=(--yes --activate-soul --models-dir "$MODELS_DIR")
     if [ -e "$ROOT_HOME/profiles/$PROFILE_NAME" ]; then
-        info "Профиль уже есть — достраиваю окружение, SOUL и файлы не трогаю."
+        info "Профиль уже есть — обновляю файлы помощника и проверяю окружение (SOUL и конфиги не трогаю)."
         args+=(--reuse-existing)
     fi
     "$PY" "$SRC/bootstrap.py" "${args[@]}"

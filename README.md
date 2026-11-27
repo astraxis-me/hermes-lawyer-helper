@@ -7,7 +7,7 @@
 > тонкие обёртки и установщик, чтобы подключить расшифровку голоса и документов к Hermes одной командой.
 > Все заслуги за распознавание — авторам этих проектов. Лицензии и источники — в [NOTICE.md](NOTICE.md).
 
-**Статус: тестовая сборка 0.1.1, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
+**Статус: тестовая сборка 0.1.2, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
 macOS и Windows не поддерживаются.
 
 ## Что умеет
@@ -25,7 +25,7 @@ macOS и Windows не поддерживаются.
 Одной командой:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.2/install.sh | bash
 ```
 
 Или через git (так можно сначала прочитать скрипт):
@@ -42,7 +42,7 @@ cd hermes-lawyer-helper
 
 1. проверяет систему (Linux, x86-64, glibc 2.28+);
 2. ставит через `apt` недостающие пакеты: `tesseract-ocr` (+ `rus`, `eng`), `poppler-utils`, `ffmpeg`, `fonts-dejavu-core`, `bzip2`, `curl`;
-3. ищет Python 3.11; если нет — ставит его через [uv](https://github.com/astral-sh/uv) (`uv python install 3.11`) в домашний каталог, без PPA и без замены системного Python;
+3. ищет Python 3.11; если нет — скачивает [uv](https://github.com/astral-sh/uv) (релиз с проверкой SHA-256) и ставит через него Python 3.11 в домашний каталог, без PPA и без замены системного Python;
 4. скачивает модели речи (~533 МБ) и сверяет SHA-256 с `models.sha256`:
    - Whisper small — [Systran/faster-whisper-small](https://huggingface.co/Systran/faster-whisper-small), ~484 МБ;
    - разметка голосов — pyannote segmentation 3.0 в формате ONNX из релизов sherpa-onnx, ~7 МБ;

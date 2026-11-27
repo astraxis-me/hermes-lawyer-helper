@@ -35,6 +35,59 @@ def hermes_root():
     return home, True
 
 
+def sync_distribution(root: Path, profile: Path) -> None:
+    """Обновить файлы дистрибутива в профиле, не затрагивая SOUL.md и пользовательские данные."""
+    if profile.is_symlink() or not profile.is_dir():
+        raise ValueError(f'каталог профиля повреждён или является ссылкой: {profile}')
+    src_skill = root / 'skills' / SKILL
+    if not (src_skill / LAUNCHER).is_file():
+        raise ValueError(f'в дистрибутиве отсутствует лаунчер: {src_skill / LAUNCHER}')
+    skills_dir = profile / 'skills'
+    if skills_dir.is_symlink():
+        raise ValueError(f'каталог skills — символическая ссылка, отказываюсь: {skills_dir}')
+    skills_dir.mkdir(mode=0o755, exist_ok=True)
+    skill = skills_dir / SKILL
+    if skill.is_symlink():
+        raise ValueError(f'каталог навыка — символическая ссылка, отказываюсь: {skill}')
+    if skill.exists() and src_skill.resolve() == skill.resolve():
+        return
+    pid = os.getpid()
+    stage = skills_dir / f'.{SKILL}.stage.{pid}'
+    backup = skills_dir / f'.{SKILL}.prev.{pid}'
+    for stale in (stage, backup):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
+        elif stale.exists() or stale.is_symlink():
+            stale.unlink()
+    try:
+        shutil.copytree(src_skill, stage, symlinks=False)
+        had_skill = skill.exists()
+        if had_skill:
+            os.replace(skill, backup)
+        try:
+            os.replace(stage, skill)
+        except OSError:
+            if had_skill and backup.exists() and not skill.exists():
+                os.replace(backup, skill)
+            raise
+        if had_skill and backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        if stage.is_dir() and not stage.is_symlink():
+            shutil.rmtree(stage, ignore_errors=True)
+        elif stage.exists() or stage.is_symlink():
+            stage.unlink(missing_ok=True)
+    dist_dst = profile / 'distribution.yaml'
+    if dist_dst.is_symlink():
+        raise ValueError(f'distribution.yaml — символическая ссылка, отказываюсь: {dist_dst}')
+    dist_tmp = profile / f'.distribution.yaml.tmp.{pid}'
+    try:
+        shutil.copy2(root / 'distribution.yaml', dist_tmp)
+        os.replace(dist_tmp, dist_dst)
+    finally:
+        dist_tmp.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--name', default='hermes-assistant', help='имя нового профиля (по умолчанию hermes-assistant)')
@@ -78,6 +131,8 @@ def main():
             if args.yes:
                 install.append('--yes')
             subprocess.run(install, env=env, check=True)
+        else:
+            sync_distribution(ROOT, profile)
         skill = profile / 'skills' / SKILL
         if not (skill / LAUNCHER).is_file():
             raise ValueError('Hermes не положил файлы помощника в ожидаемое место: ' + str(skill))
@@ -86,11 +141,16 @@ def main():
         lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()
         ready_marker = runtime / '.ready'
         py = runtime / 'bin' / 'python'
+        marker_text = None
+        if ready_marker.is_file():
+            try:
+                marker_text = ready_marker.read_text(encoding='utf-8').strip()
+            except (OSError, UnicodeDecodeError):
+                marker_text = None
         venv_ready = (
             py.exists()
             and os.access(py, os.X_OK)
-            and ready_marker.is_file()
-            and ready_marker.read_text(encoding='utf-8').strip() == lock_hash
+            and marker_text == lock_hash
         )
         if venv_ready:
             print(f'Окружение уже есть: {runtime}')
