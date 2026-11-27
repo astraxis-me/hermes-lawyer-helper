@@ -59,7 +59,7 @@ def _seed_v1_profile(home: Path, models_dir: Path, *, lock_text: str = 'pkg==1.0
 
 def _bootstrap_runner_code() -> str:
     return r"""
-import os, pathlib, platform, signal, subprocess, sys, time
+import os, pathlib, platform, shutil, signal, subprocess, sys, time
 
 sys.path.insert(0, os.environ['BOOT_REPO'])
 sys.platform = 'linux'
@@ -71,6 +71,7 @@ import bootstrap
 real_run = subprocess.run
 real_write_json = bootstrap._write_json_atomic
 real_rm_path = bootstrap._rm_path
+real_copyfileobj = shutil.copyfileobj
 
 
 def fake_run(cmd, *args, **kwargs):
@@ -122,8 +123,23 @@ def wrapped_write_json(path, data):
             time.sleep(0.05)
 
 
+def wrapped_copyfileobj(fsrc, fdst, *args, **kwargs):
+    hold = os.environ.get('TEST_HOLD_AT')
+    dst_name = getattr(fdst, 'name', '')
+    if (
+        (hold == 'dist_backup_open' and '.distribution.yaml.backup-tmp.' in str(dst_name))
+        or (hold == 'models_backup_open' and '.models-path.backup-tmp.' in str(dst_name))
+    ):
+        pathlib.Path(os.environ['TEST_READY_FLAG']).write_text(str(dst_name), encoding='utf-8')
+        go = os.environ.get('TEST_PROCEED_FLAG')
+        while not (go and pathlib.Path(go).exists()):
+            time.sleep(0.05)
+    return real_copyfileobj(fsrc, fdst, *args, **kwargs)
+
+
 subprocess.run = fake_run
 bootstrap._write_json_atomic = wrapped_write_json
+shutil.copyfileobj = wrapped_copyfileobj
 
 if os.environ.get('TEST_FAIL_MODELS_OPEN') == '1':
     orig_open = pathlib.Path.open
@@ -545,6 +561,205 @@ class BootstrapSecurityAndRecoveryTests(unittest.TestCase):
             self.assertIn('Восстановлено прежнее состояние', res_leg.stdout)
             self.assertTrue((prof3 / '.assistant-venv' / 'v1-venv.txt').exists())
             self.assertTrue((prof3 / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+
+    def test_sigkill_during_dist_backup_open_preserves_manifest(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v1.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            orig_manifest = (profile / 'distribution.yaml').read_text(encoding='utf-8')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.4', lock_text='pkg==1.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'dist_open.ready'
+            proceed_flag = work / 'dist_open.go'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing'],
+                extra_env={
+                    'TEST_HOLD_AT': 'dist_backup_open',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                tmp_path = Path(ready_flag.read_text(encoding='utf-8').strip())
+                self.assertTrue(tmp_path.exists())
+                self.assertEqual(tmp_path.stat().st_size, 0)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            dist_v1 = work / 'dist_v1'
+            _write_dist(dist_v1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            res2 = _run_bootstrap(dist_v1, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_manifest)
+            self.assertEqual(list(profile.glob('*.backup-tmp.*')), [])
+            self.assertEqual(list(profile.glob('*.tmp.*')), [])
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+
+    def test_sigkill_during_models_backup_open_preserves_models_path(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            home = work / 'hermes'
+            models_v1 = work / 'models-v1'
+            models_v2 = work / 'models-v2'
+            models_v1.mkdir()
+            models_v2.mkdir()
+            profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+            orig_manifest = (profile / 'distribution.yaml').read_text(encoding='utf-8')
+            orig_models = (profile / '.models-path').read_text(encoding='utf-8')
+            dist = work / 'dist'
+            _write_dist(dist, '0.2.4', lock_text='pkg==2.0\n', marker_file='v2.txt')
+
+            ready_flag = work / 'models_open.ready'
+            proceed_flag = work / 'models_open.go'
+            p1 = _run_bootstrap(
+                dist, home, ['--yes', '--reuse-existing', '--models-dir', str(models_v2)],
+                extra_env={
+                    'TEST_HOLD_AT': 'models_backup_open',
+                    'TEST_READY_FLAG': str(ready_flag),
+                    'TEST_PROCEED_FLAG': str(proceed_flag),
+                },
+                wait=False,
+            )
+            try:
+                _wait_for(ready_flag)
+                tmp_path = Path(ready_flag.read_text(encoding='utf-8').strip())
+                self.assertTrue(tmp_path.exists())
+                self.assertEqual(tmp_path.stat().st_size, 0)
+                p1.kill()
+                p1.wait(timeout=5)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+                if p1.stderr is not None:
+                    p1.stderr.close()
+
+            dist_v1 = work / 'dist_v1'
+            _write_dist(dist_v1, '0.2.2', lock_text='pkg==1.0\n', marker_file='v1.txt')
+            res2 = _run_bootstrap(dist_v1, home, ['--yes', '--reuse-existing'])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn('Восстановлено прежнее состояние', res2.stdout)
+            self.assertEqual((profile / '.models-path').read_text(encoding='utf-8'), orig_models)
+            self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_manifest)
+            self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v1.txt').exists())
+            self.assertFalse((profile / 'skills' / 'hermes-assistant' / 'v2.txt').exists())
+            self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists())
+            self.assertFalse((profile / '.assistant-venv' / 'v2-venv.txt').exists())
+            self.assertEqual(list(profile.glob('*.backup-tmp.*')), [])
+            self.assertEqual(list(profile.glob('*.tmp.*')), [])
+            self.assertFalse((profile / '.upgrade-txn.json').exists())
+
+    def test_recovery_ignores_newer_tmp_files_in_favor_of_published_backups(self):
+        sys.path.insert(0, str(ROOT))
+        import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            models_v1 = work / 'models-v1'
+            models_v1.mkdir()
+
+            for mode in ('with_txn', 'malformed_txn', 'legacy_no_txn'):
+                home = work / f'home_{mode}'
+                profile = _seed_v1_profile(home, models_v1, lock_text='pkg==1.0\n')
+                orig_manifest = (profile / 'distribution.yaml').read_text(encoding='utf-8')
+                orig_models = (profile / '.models-path').read_text(encoding='utf-8')
+
+                # Move real v1 state to published .prev.100 backups (older mtime) and plant broken live state
+                old_ns = 1_700_000_000_000_000_000
+                new_ns = 1_800_000_000_000_000_000
+
+                venv_prev = profile / '.assistant-venv.prev.100'
+                (profile / '.assistant-venv').rename(venv_prev)
+                (profile / '.assistant-venv').mkdir()
+                skill_prev = profile / 'skills' / '.hermes-assistant.prev.100'
+                (profile / 'skills' / 'hermes-assistant').rename(skill_prev)
+                (profile / 'skills' / 'hermes-assistant').mkdir()
+                dist_prev = profile / '.distribution.yaml.prev.100'
+                (profile / 'distribution.yaml').rename(dist_prev)
+                (profile / 'distribution.yaml').write_text('broken\n', encoding='utf-8')
+                models_prev = profile / '.models-path.prev.100'
+                (profile / '.models-path').rename(models_prev)
+                (profile / '.models-path').write_text('/broken/models\n', encoding='utf-8')
+
+                for p in (venv_prev, skill_prev, dist_prev, models_prev):
+                    os.utime(p, ns=(old_ns, old_ns))
+
+                # Create empty/corrupt tmp files with strictly newer mtime_ns
+                tmp_candidates = [
+                    profile / '.distribution.yaml.prev.200.tmp.200',
+                    profile / '.distribution.yaml.backup-tmp.200',
+                    profile / '.distribution.yaml.tmp.200',
+                    profile / '.models-path.prev.200.tmp.200',
+                    profile / '.models-path.backup-tmp.200',
+                    profile / '.models-path.tmp.200',
+                ]
+                for tp in tmp_candidates:
+                    tp.write_bytes(b'')
+                    os.utime(tp, ns=(new_ns, new_ns))
+
+                venv_tmp_dir = profile / '.assistant-venv.prev.200.tmp.200'
+                venv_tmp_dir.mkdir()
+                os.utime(venv_tmp_dir, ns=(new_ns, new_ns))
+                skill_tmp_dir = profile / 'skills' / '.hermes-assistant.prev.200.tmp.200'
+                skill_tmp_dir.mkdir()
+                os.utime(skill_tmp_dir, ns=(new_ns, new_ns))
+
+                if mode == 'with_txn':
+                    (profile / '.upgrade-txn.json').write_text(
+                        json.dumps({
+                            'state': 'in_progress',
+                            'had_skill': True,
+                            'had_dist': True,
+                            'had_venv': True,
+                            'had_models_path': True,
+                            'had_soul': False,
+                            'skill_backup': '.hermes-assistant.prev.100',
+                            'dist_backup': '.distribution.yaml.prev.100',
+                            'venv_backup': '.assistant-venv.prev.100',
+                            'models_backup': '.models-path.prev.100',
+                        }) + '\n',
+                        encoding='utf-8',
+                    )
+                elif mode == 'malformed_txn':
+                    (profile / '.upgrade-txn.json').write_text(
+                        json.dumps({
+                            'state': 'in_progress',
+                            'had_skill': True,
+                            'had_dist': True,
+                            'had_venv': True,
+                            'had_models_path': True,
+                            'had_soul': False,
+                            'skill_backup': '.hermes-assistant.prev.200.tmp.200',
+                            'dist_backup': '.distribution.yaml.prev.200.tmp.200',
+                            'venv_backup': '.assistant-venv.prev.200.tmp.200',
+                            'models_backup': '.models-path.prev.200.tmp.200',
+                        }) + '\n',
+                        encoding='utf-8',
+                    )
+
+                bootstrap._recover_orphaned_backups(profile)
+
+                self.assertEqual((profile / 'distribution.yaml').read_text(encoding='utf-8'), orig_manifest, mode)
+                self.assertEqual((profile / '.models-path').read_text(encoding='utf-8'), orig_models, mode)
+                self.assertTrue((profile / '.assistant-venv' / 'v1-venv.txt').exists(), mode)
+                self.assertTrue((profile / 'skills' / 'hermes-assistant' / 'v1.txt').exists(), mode)
+                self.assertEqual(list(profile.glob('*.prev.*')), [], mode)
+                self.assertEqual(list(profile.glob('*.tmp.*')), [], mode)
+                self.assertEqual(list(profile.glob('*.backup-tmp.*')), [], mode)
+                self.assertEqual(list((profile / 'skills').glob('.*.prev.*')), [], mode)
+                self.assertFalse((profile / '.upgrade-txn.json').exists(), mode)
 
 
 class InstallShCommitPinAndSymlinkTests(unittest.TestCase):

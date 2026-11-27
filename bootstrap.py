@@ -75,9 +75,11 @@ def _fsync_dir(path: Path) -> None:
 
 def _atomic_copy(src: Path, dst: Path, tmp: Path) -> None:
     _rm_path(tmp)
-    shutil.copy2(src, tmp)
-    with tmp.open('rb') as fh:
-        os.fsync(fh.fileno())
+    with src.open('rb') as src_fh, tmp.open('xb') as dst_fh:
+        shutil.copyfileobj(src_fh, dst_fh)
+        dst_fh.flush()
+        os.fsync(dst_fh.fileno())
+    shutil.copystat(src, tmp)
     os.replace(tmp, dst)
     _fsync_dir(dst.parent)
 
@@ -99,6 +101,24 @@ def _safe_name(name: object) -> str | None:
     if '/' in name or '\\' in name or '\x00' in name:
         return None
     return name
+
+
+def _safe_backup_name(name: object, prefix: str) -> str | None:
+    safe = _safe_name(name)
+    if safe is None or '.tmp.' in safe:
+        return None
+    if not re.fullmatch(rf'{re.escape(prefix)}\.prev\.[0-9]+', safe):
+        return None
+    return safe
+
+
+def _published_backups(directory: Path, prefix: str) -> list[Path]:
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    return [
+        p for p in directory.glob(f'{prefix}.prev.*')
+        if _safe_backup_name(p.name, prefix) is not None and not p.is_symlink()
+    ]
 
 
 def _validate_profile_paths(profile: Path, *, check_models: bool = False) -> None:
@@ -177,9 +197,11 @@ def _cleanup_stale_files(profile: Path) -> None:
         '.assistant-venv.prev.*',
         '.distribution.yaml.prev.*',
         '.distribution.yaml.tmp.*',
+        '.distribution.yaml.backup-tmp.*',
         '.distribution.yaml.prev.*.tmp.*',
         '.models-path.prev.*',
         '.models-path.tmp.*',
+        '.models-path.backup-tmp.*',
         '.models-path.prev.*.tmp.*',
         f'{TXN_FILE}.tmp.*',
     ):
@@ -201,7 +223,7 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
     soul_path = profile / 'SOUL.md'
     restored = False
 
-    models_backup_name = _safe_name(txn.get('models_backup'))
+    models_backup_name = _safe_backup_name(txn.get('models_backup'), '.models-path')
     models_backup = (profile / models_backup_name) if models_backup_name else None
     if models_backup is not None and (models_backup.exists() or models_backup.is_symlink()) and not models_path.is_symlink():
         if not models_backup.is_symlink():
@@ -215,7 +237,7 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
         _rm_path(soul_path)
         restored = True
 
-    venv_backup_name = _safe_name(txn.get('venv_backup'))
+    venv_backup_name = _safe_backup_name(txn.get('venv_backup'), '.assistant-venv')
     venv_backup = (profile / venv_backup_name) if venv_backup_name else None
     if venv_backup is not None and venv_backup.exists() and not venv_backup.is_symlink() and not runtime.is_symlink():
         _rm_path(runtime)
@@ -227,7 +249,7 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
     elif runtime.exists() and not runtime.is_symlink() and not (runtime / '.ready').is_file():
         _rm_path(runtime)
 
-    skill_backup_name = _safe_name(txn.get('skill_backup'))
+    skill_backup_name = _safe_backup_name(txn.get('skill_backup'), f'.{SKILL}')
     skill_backup = (skills_dir / skill_backup_name) if (
         skill_backup_name and skills_dir.is_dir() and not skills_dir.is_symlink()
     ) else None
@@ -239,7 +261,7 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
         _rm_path(skill)
         restored = True
 
-    dist_backup_name = _safe_name(txn.get('dist_backup'))
+    dist_backup_name = _safe_backup_name(txn.get('dist_backup'), '.distribution.yaml')
     dist_backup = (profile / dist_backup_name) if dist_backup_name else None
     if dist_backup is not None and dist_backup.exists() and not dist_backup.is_symlink() and not dist_dst.is_symlink():
         os.replace(dist_backup, dist_dst)
@@ -254,11 +276,10 @@ def _rollback_from_txn(profile: Path, txn: dict) -> bool:
 def _restore_newest_backups(profile: Path) -> bool:
     runtime = profile / '.assistant-venv'
     skills_dir = profile / 'skills'
-    venv_prev = _newest(list(profile.glob('.assistant-venv.prev.*')))
-    skill_prev = (_newest(list(skills_dir.glob(f'.{SKILL}.prev.*')))
-                  if skills_dir.is_dir() and not skills_dir.is_symlink() else None)
-    dist_prev = _newest(list(profile.glob('.distribution.yaml.prev.*')))
-    models_prev = _newest(list(profile.glob('.models-path.prev.*')))
+    venv_prev = _newest(_published_backups(profile, '.assistant-venv'))
+    skill_prev = _newest(_published_backups(skills_dir, f'.{SKILL}'))
+    dist_prev = _newest(_published_backups(profile, '.distribution.yaml'))
+    models_prev = _newest(_published_backups(profile, '.models-path'))
     if not any(p is not None for p in (venv_prev, skill_prev, dist_prev, models_prev)):
         return False
     if venv_prev is not None and not venv_prev.is_symlink() and not runtime.is_symlink():
@@ -368,7 +389,7 @@ def sync_distribution(
     stage = skills_dir / f'.{SKILL}.stage.{pid}'
     skill_backup = skills_dir / f'.{SKILL}.prev.{pid}'
     dist_backup = profile / f'.distribution.yaml.prev.{pid}'
-    dist_backup_tmp = profile / f'.distribution.yaml.prev.{pid}.tmp.{pid}'
+    dist_backup_tmp = profile / f'.distribution.yaml.backup-tmp.{pid}'
     dist_tmp = profile / f'.distribution.yaml.tmp.{pid}'
     for stale in (stage, skill_backup, dist_backup, dist_backup_tmp, dist_tmp):
         _rm_path(stale)
@@ -567,7 +588,7 @@ def main():
                         raise ValueError(f'.models-path — символическая ссылка, отказываюсь: {models_path}')
                     if models_path.is_file():
                         models_backup = profile / f'.models-path.prev.{os.getpid()}'
-                        models_backup_tmp = profile / f'.models-path.prev.{os.getpid()}.tmp.{os.getpid()}'
+                        models_backup_tmp = profile / f'.models-path.backup-tmp.{os.getpid()}'
                         _atomic_copy(models_path, models_backup, models_backup_tmp)
                         models_backup_tmp = None
                     elif models_path.exists():

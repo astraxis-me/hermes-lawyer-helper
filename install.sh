@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Цифровой помощник Hermes 0.2.3 — установщик для Linux x86-64 (Ubuntu/Debian).
+# Цифровой помощник Hermes 0.2.4 — установщик для Linux x86-64 (Ubuntu/Debian).
 #
-#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.3/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.2.4/install.sh | bash
 # или
-#   git clone --branch v0.2.3 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
+#   git clone --branch v0.2.4 https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
 #
 # Что делает: ставит системные пакеты (apt, нужен sudo), Python 3.11 (через uv, если своего нет),
 # скачивает модели речи (GigaAM-v4 + разметка голосов, ~495 МБ) и проверяет их SHA-256, ставит профиль Hermes «hermes-assistant»
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
-REPO_REF="${HERMES_ASSISTANT_REF:-v0.2.3}"
+REPO_REF="${HERMES_ASSISTANT_REF:-v0.2.4}"
 REPO_COMMIT="${HERMES_ASSISTANT_COMMIT:-}"
 UV_VERSION="0.13.10"
 UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
