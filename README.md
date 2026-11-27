@@ -7,7 +7,7 @@
 > тонкие обёртки и установщик, чтобы подключить расшифровку голоса и документов к Hermes одной командой.
 > Все заслуги за распознавание — авторам этих проектов. Лицензии и источники — в [NOTICE.md](NOTICE.md).
 
-**Статус: тестовая сборка 0.1.0, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
+**Статус: тестовая сборка 0.1.1, не готовый продукт.** Работает на Linux x86-64 (Ubuntu/Debian).
 macOS и Windows не поддерживаются.
 
 ## Что умеет
@@ -25,7 +25,7 @@ macOS и Windows не поддерживаются.
 Одной командой:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.1/install.sh | bash
 ```
 
 Или через git (так можно сначала прочитать скрипт):
@@ -62,7 +62,7 @@ python3.11 bootstrap.py --yes --activate-soul        # нужен именно C
 ```
 
 Модели скачайте по ссылкам из [skills/hermes-assistant/speech/README.md](skills/hermes-assistant/speech/README.md)
-и проверьте: `cd КАТАЛОГ_МОДЕЛЕЙ && sha256sum -c /путь/к/hermes-assistant/models.sha256`.
+и проверьте: `cd КАТАЛОГ_МОДЕЛЕЙ && sha256sum -c /путь/к/hermes-lawyer-helper/models.sha256`.
 `hermes profile install <git-url>` без `bootstrap.py` положит в профиль только файлы скилла, окружения Python не будет.
 
 ## Как пользоваться

@@ -5,10 +5,12 @@ under the normal Hermes root (~/.hermes by default). The default profile and
 other profiles are never modified.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 
@@ -27,10 +29,9 @@ def hermes_root():
     if not home.is_absolute():
         raise ValueError('HERMES_HOME должен быть абсолютным путём')
     home = home.resolve()
-    parts = home.parts
-    if 'profiles' in parts:
-        # Запущено внутри профиля: корень — каталог над «profiles».
-        return Path(*parts[:parts.index('profiles')]), True
+    if len(home.parts) >= 3 and home.parent.name == 'profiles':
+        # Запущено внутри профиля (<root>/profiles/<name>): корень — каталог над «profiles».
+        return home.parent.parent, True
     return home, True
 
 
@@ -43,8 +44,12 @@ def main():
     parser.add_argument('--models-dir', type=Path, help='каталог с моделями речи (запоминается для лаунчера)')
     parser.add_argument('--reuse-existing', action='store_true',
                         help='профиль уже установлен: не вызывать hermes profile install, только достроить окружение')
+    parser.add_argument('--print-root', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
+        if args.print_root:
+            print(hermes_root()[0])
+            return
         if (platform.python_implementation() != 'CPython' or sys.version_info[:2] != (3, 11)
                 or sys.platform != 'linux' or platform.machine() != 'x86_64'):
             raise ValueError('нужен CPython 3.11 на Linux x86-64 (glibc)')
@@ -77,19 +82,35 @@ def main():
         if not (skill / LAUNCHER).is_file():
             raise ValueError('Hermes не положил файлы помощника в ожидаемое место: ' + str(skill))
         runtime = profile / '.assistant-venv'
-        if (runtime / 'bin' / 'python').exists():
+        lockfile = skill / 'requirements.lock'
+        lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+        ready_marker = runtime / '.ready'
+        py = runtime / 'bin' / 'python'
+        venv_ready = (
+            py.exists()
+            and os.access(py, os.X_OK)
+            and ready_marker.is_file()
+            and ready_marker.read_text(encoding='utf-8').strip() == lock_hash
+        )
+        if venv_ready:
             print(f'Окружение уже есть: {runtime}')
         else:
+            if runtime.exists() or runtime.is_symlink():
+                print(f'Пересобираю незавершённое или устаревшее окружение: {runtime}')
+                if runtime.is_dir() and not runtime.is_symlink():
+                    shutil.rmtree(runtime)
+                else:
+                    runtime.unlink()
             runtime.mkdir(mode=0o700, exist_ok=True)
             subprocess.run([sys.executable, '-I', '-m', 'venv', runtime], check=True)
-            py = runtime / 'bin' / 'python'
             pip = [py, '-I', '-m', 'pip', '--isolated', '--no-cache-dir', '--disable-pip-version-check']
             source = (['--no-index', '--find-links', str(args.wheelhouse.resolve())] if args.wheelhouse else
                       ['--index-url', 'https://pypi.org/simple'])
             pip_env = {**os.environ, 'PIP_CONFIG_FILE': os.devnull}
             subprocess.run([*pip, 'install', '--require-hashes', '--only-binary=:all:', *source,
-                            '-r', skill / 'requirements.lock'], env=pip_env, check=True)
+                            '-r', lockfile], env=pip_env, check=True)
             subprocess.run([*pip, 'check'], env=pip_env, check=True)
+            ready_marker.write_text(lock_hash + '\n', encoding='utf-8')
         if args.models_dir is not None:
             (profile / '.models-path').write_text(str(args.models_dir.resolve()) + '\n', encoding='utf-8')
         if template is not None:

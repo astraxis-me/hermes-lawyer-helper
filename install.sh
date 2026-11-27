@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Цифровой помощник Hermes 0.1.0 — установщик для Linux x86-64 (Ubuntu/Debian).
+# Цифровой помощник Hermes 0.1.1 — установщик для Linux x86-64 (Ubuntu/Debian).
 #
-#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/astraxis-me/hermes-lawyer-helper/v0.1.1/install.sh | bash
 # или
 #   git clone https://github.com/astraxis-me/hermes-lawyer-helper.git && cd hermes-lawyer-helper && ./install.sh
 #
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 REPO_URL="${HERMES_ASSISTANT_REPO:-https://github.com/astraxis-me/hermes-lawyer-helper.git}"
-REPO_REF="${HERMES_ASSISTANT_REF:-main}"
+REPO_REF="${HERMES_ASSISTANT_REF:-v0.1.1}"
 PROFILE_NAME="hermes-assistant"
 MODELS_DIR="${HERMES_ASSISTANT_MODELS:-${XDG_DATA_HOME:-$HOME/.local/share}/hermes-assistant/models}"
 HF_BASE="${HF_ENDPOINT:-https://huggingface.co}"
@@ -88,12 +88,16 @@ if [ -z "$SRC" ]; then
     if [ "${NEED_GIT:-0}" -eq 1 ]; then
         [ "$SKIP_APT" -eq 0 ] || die "Нужен git (apt install git)."
         command -v apt-get >/dev/null 2>&1 || die "Нужен git."
+        if [ -n "$SUDO" ] && ! command -v sudo >/dev/null 2>&1; then
+            die "Нужен sudo или root. Выполните под root: apt-get install -y git ca-certificates"
+        fi
         info "Ставлю git"
         $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
     fi
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/hermes-assistant/src"
     if [ -d "$cache/.git" ]; then
         info "Обновляю $cache"
+        git -C "$cache" remote set-url origin "$REPO_URL"
         git -C "$cache" fetch --quiet --depth 1 origin "$REPO_REF"
         git -C "$cache" checkout --quiet --detach FETCH_HEAD
     else
@@ -173,8 +177,16 @@ download() { # url dest
     mkdir -p "$(dirname "$dest")"
     local bar="-sS"
     if [ -t 2 ]; then bar="--progress-bar"; fi
-    curl -fL --retry 4 --retry-delay 3 -C - "$bar" -o "$dest.part" "$url"
+    if ! curl -fL --retry 4 --retry-delay 3 -C - "$bar" -o "$dest.part" "$url"; then
+        rm -f "$dest.part"
+        curl -fL --retry 4 --retry-delay 3 "$bar" -o "$dest.part" "$url"
+    fi
     mv -f "$dest.part" "$dest"
+}
+model_file_ok() {
+    local rel="$1"
+    [ -s "$MODELS_DIR/$rel" ] || return 1
+    (cd "$MODELS_DIR" && awk -v r="$rel" '$2 == r { print }' "$SRC/models.sha256" | sha256sum -c --quiet >/dev/null 2>&1)
 }
 models_ok() { (cd "$MODELS_DIR" 2>/dev/null && sha256sum -c --quiet "$SRC/models.sha256" >/dev/null 2>&1); }
 if [ "$SKIP_MODELS" -eq 1 ]; then
@@ -188,21 +200,24 @@ else
     mkdir -p "$MODELS_DIR/whisper-small"
     info "Whisper small (Systran/faster-whisper-small, ревизия ${WHISPER_REV:0:7}), основной файл ~484 МБ"
     for f in config.json tokenizer.json vocabulary.txt model.bin; do
-        if [ ! -s "$MODELS_DIR/whisper-small/$f" ] || \
-           ! (cd "$MODELS_DIR" && grep " whisper-small/$f\$" "$SRC/models.sha256" | sha256sum -c --quiet >/dev/null 2>&1); then
+        if ! model_file_ok "whisper-small/$f"; then
+            rm -f "$MODELS_DIR/whisper-small/$f" "$MODELS_DIR/whisper-small/$f.part"
             download "$HF_BASE/Systran/faster-whisper-small/resolve/$WHISPER_REV/$f" "$MODELS_DIR/whisper-small/$f"
         fi
     done
-    if [ ! -s "$MODELS_DIR/sherpa-onnx-pyannote-segmentation-3-0/model.onnx" ]; then
+    if ! model_file_ok "sherpa-onnx-pyannote-segmentation-3-0/model.onnx"; then
         info "Модель разметки голосов (segmentation), ~7 МБ"
+        rm -f "$MODELS_DIR/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
         tmp="$MODELS_DIR/.segmentation.tar.bz2"
+        rm -f "$tmp" "$tmp.part"
         download "$SEG_URL" "$tmp"
         echo "$SEG_SHA  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; die "Контрольная сумма архива segmentation не совпала."; }
         tar -xjf "$tmp" -C "$MODELS_DIR"
         rm -f "$tmp"
     fi
-    if [ ! -s "$MODELS_DIR/$EMB_NAME" ]; then
+    if ! model_file_ok "$EMB_NAME"; then
         info "Модель голосовых отпечатков (embedding), ~40 МБ"
+        rm -f "$MODELS_DIR/$EMB_NAME" "$MODELS_DIR/$EMB_NAME.part"
         download "$EMB_URL" "$MODELS_DIR/$EMB_NAME"
     fi
     if models_ok; then
@@ -219,8 +234,7 @@ if [ "$SKIP_HERMES" -eq 1 ]; then
     info "Пропускаю установку профиля (--no-hermes)."
     KIT=""
 else
-    ROOT_HOME="${HERMES_HOME:-$HOME/.hermes}"
-    case "$ROOT_HOME" in */profiles/*) ROOT_HOME="${ROOT_HOME%%/profiles/*}" ;; esac
+    ROOT_HOME="$("$PY" "$SRC/bootstrap.py" --print-root)"
     args=(--yes --activate-soul --models-dir "$MODELS_DIR")
     if [ -e "$ROOT_HOME/profiles/$PROFILE_NAME" ]; then
         info "Профиль уже есть — достраиваю окружение, SOUL и файлы не трогаю."
@@ -250,7 +264,14 @@ else
     fi
 fi
 
-cat << DONE
+if [ "$SKIP_HERMES" -eq 1 ]; then
+    cat << DONE
+
+Готово. Окружение подготовлено без установки профиля Hermes (--no-hermes).
+Модели лежат здесь: $MODELS_DIR
+DONE
+else
+    cat << DONE
 
 Готово. Цифровой помощник Hermes установлен как профиль «$PROFILE_NAME».
 
@@ -264,3 +285,4 @@ cat << DONE
 в чате Hermes, он уйдёт на внешний сервис. Документы и записи доверителей в облако не отправляйте.
 Имена, даты и суммы всегда сверяйте с оригиналом.
 DONE
+fi

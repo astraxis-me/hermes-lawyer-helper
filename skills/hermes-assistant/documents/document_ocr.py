@@ -123,7 +123,7 @@ def markdown(path, pages, pdf_requested, pdf_created):
         if pdf_requested and not pdf_created:
             out.write("**PDF не создан:** OCR не вернул текст ни на одной странице.\n\n")
         elif pdf_created:
-            out.write("Сопутствующий PDF и его скрытый OCR-слой также недоверенны.\n\n")
+            out.write("Сопутствующий PDF и его скрытый OCR-слой также недоверенные.\n\n")
         for number, page in enumerate(pages, 1):
             out.write(f"## Страница {number}\n\nИсточник текста: {page.method}.\n\n")
             if pdf_created and not page.pdf_text:

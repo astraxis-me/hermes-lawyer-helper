@@ -3,8 +3,8 @@ set -eu
 skill=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 profile=$(CDPATH='' cd -- "$skill/../.." && pwd -P)
 py="$profile/.assistant-venv/bin/python"
-if [ ! -x "$py" ]; then
-    printf '%s\n' 'Окружение помощника не найдено: запустите install.sh (или bootstrap.py) из репозитория hermes-assistant.' >&2
+if [ ! -x "$py" ] || [ ! -f "$profile/.assistant-venv/.ready" ]; then
+    printf '%s\n' 'Окружение помощника не найдено или установка не завершена: запустите install.sh (или bootstrap.py) из репозитория hermes-lawyer-helper.' >&2
     exit 1
 fi
 case "${1:-}" in
